@@ -39,7 +39,7 @@ struct PhotoScannerTests {
         try Data("raw".utf8).write(to: dcim.appendingPathComponent("IMG_0001.CR3"))
         try Data("ignored".utf8).write(to: management.appendingPathComponent("IMG_9999.JPG"))
 
-        let groups = InfrastructureTestSupport.scanner().scan(
+        let groups = try InfrastructureTestSupport.scanner().scan(
             root: root,
             initialPresentationBatchSize: .max,
             initialPresentationGroupTarget: .max,
@@ -66,7 +66,7 @@ struct PhotoScannerTests {
         }
 
         let events = Mutex<[ScannerProgressEvent]>([])
-        let groups = InfrastructureTestSupport.scanner().scan(
+        let groups = try InfrastructureTestSupport.scanner().scan(
             root: root,
             initialPresentationBatchSize: 1,
             initialPresentationGroupTarget: 2,
@@ -108,14 +108,14 @@ struct PhotoScannerTests {
             traversalPolicy: FilesystemTraversalPolicy()
         )
         let scanTask = Task.detached {
-            scanner.scan(
+            try scanner.scan(
                 root: root,
                 initialPresentationBatchSize: 1,
                 initialPresentationGroupTarget: 1,
                 progress: nil
             )
         }
-        let groups = await scanTask.value
+        let groups = try await scanTask.value
         #expect(groups.isEmpty)
     }
 
@@ -200,7 +200,7 @@ struct PhotoScannerTests {
         try writeFixture(root.appendingPathComponent("unsupported/OTHER.BIN"), timestamp: timestamp)
 
         let scanner = InfrastructureTestSupport.scanner()
-        let groups = scanner.scan(
+        let groups = try scanner.scan(
             root: root,
             initialPresentationBatchSize: .max,
             initialPresentationGroupTarget: .max,
@@ -234,7 +234,7 @@ struct PhotoScannerTests {
         #expect(groups.allSatisfy { !$0.id.contains("unsupported") })
         #expect(groups.map(\.presentationOrder) == Array(0..<groups.count))
 
-        let repeated = scanner.scan(
+        let repeated = try scanner.scan(
             root: root,
             initialPresentationBatchSize: .max,
             initialPresentationGroupTarget: .max,

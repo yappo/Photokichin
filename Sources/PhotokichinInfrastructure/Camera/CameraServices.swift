@@ -416,10 +416,22 @@ enum CameraCatalogBuilder {
 
         let previousByID = Dictionary(uniqueKeysWithValues: previousGroups.map { ($0.id, $0) })
         var groupsByKey: [String: PhotoGroup] = [:]
-        for asset in allAssets {
-            let groupKey = pairedGroupKeys[asset.identifier] ?? remotePathWithoutExtension(asset.remotePath)
+        let ordered = allAssets.sorted { lhs, rhs in
+            let leftPaired = pairedGroupKeys[lhs.identifier] != nil
+            let rightPaired = pairedGroupKeys[rhs.identifier] != nil
+            if lhs.variant != rhs.variant { return lhs.variant == .renderedImage || rhs.variant == .movie }
+            if leftPaired != rightPaired { return leftPaired }
+            return SourceIdentity.prefers(URL(fileURLWithPath: lhs.remotePath), over: URL(fileURLWithPath: rhs.remotePath), variant: lhs.variant)
+        }
+        for asset in ordered {
+            let stem = pairedGroupKeys[asset.identifier] ?? remotePathWithoutExtension(asset.remotePath)
+            let occupied = groupsByKey[stem]?.cameraReference?.asset(for: asset.variant) != nil
+            let groupKey = occupied ? asset.remotePath : stem
             let groupID = "camera:\(cameraID):\(groupKey)"
-            var group = groupsByKey[groupKey] ?? previousByID[groupID] ?? PhotoGroup(
+            let previous = previousByID[groupID].flatMap { group in
+                group.cameraReference?.assets.contains(where: { $0.identifier == asset.identifier }) == true ? group : nil
+            }
+            var group = groupsByKey[groupKey] ?? previous ?? PhotoGroup(
                 id: groupID,
                 basename: URL(fileURLWithPath: groupKey).lastPathComponent,
                 directory: cameraDirectoryURL(cameraID: cameraID, remotePath: asset.remotePath),
@@ -446,7 +458,7 @@ enum CameraCatalogBuilder {
                 importedRenderedImage: false,
                 importedRAW: false,
                 isMetadataLoaded: false,
-                cameraReference: CameraPhotoReference(cameraID: cameraID, groupKey: groupKey, assets: [])
+                cameraReference: CameraPhotoReference(cameraID: cameraID, groupKey: stem, assets: [])
             )
 
             let cameraAsset = CameraAssetReference(
@@ -456,10 +468,10 @@ enum CameraCatalogBuilder {
                 fileSize: asset.fileSize,
                 captureDate: asset.captureDate
             )
-            let existingAssets = group.cameraReference?.assets ?? []
+            let existingAssets = groupsByKey[groupKey]?.cameraReference?.assets ?? []
             var assets = existingAssets.filter { $0.variant != asset.variant }
             assets.append(cameraAsset)
-            group.cameraReference = CameraPhotoReference(cameraID: cameraID, groupKey: groupKey, assets: assets)
+            group.cameraReference = CameraPhotoReference(cameraID: cameraID, groupKey: stem, assets: assets)
             if let date = asset.captureDate,
                group.captureDate == nil || date < group.captureDate! {
                 group.captureDate = date
@@ -756,7 +768,7 @@ final class CameraMonitor: NSObject, CameraMonitoring, ICDeviceBrowserDelegate, 
         guard let reference = group.cameraReference else {
             return "camera:unknown:\(group.id):\(variant.rawValue)"
         }
-        return Self.catalogSourceKey(cameraID: reference.cameraID, groupKey: reference.groupKey, variant: variant)
+        return CameraSourceLocation.catalogKey(reference: reference, variant: variant)
     }
 
     nonisolated static func catalogSourceKey(cameraID: String, groupKey: String, variant: AssetVariant) -> String {
@@ -1081,7 +1093,7 @@ final class CameraMonitor: NSObject, CameraMonitoring, ICDeviceBrowserDelegate, 
         records[id] = record
         catalogTraces[id] = CatalogTrace()
         logger.notice(
-            "camera_io session_requested camera_id=\(id, privacy: .public) support_identifier=\(supportIdentifier ?? "none", privacy: .public) usb_vendor_id=\(camera.usbVendorID, privacy: .public) usb_product_id=\(camera.usbProductID, privacy: .public) usb_location_id=\(camera.usbLocationID, privacy: .public) usb_speed=\(record.usbInfo.speed, privacy: .public) usb_probe_elapsed_ms=\(record.usbInfo.probeElapsed * 1000, privacy: .public)"
+            "camera_io session_requested support_identifier=\(supportIdentifier ?? "none", privacy: .public) usb_vendor_id=\(camera.usbVendorID, privacy: .public) usb_product_id=\(camera.usbProductID, privacy: .public) usb_speed=\(record.usbInfo.speed, privacy: .public) usb_probe_elapsed_ms=\(record.usbInfo.probeElapsed * 1000, privacy: .public)"
         )
         camera.delegate = self
         publishDescriptors()
@@ -1298,7 +1310,7 @@ final class CameraMonitor: NSObject, CameraMonitoring, ICDeviceBrowserDelegate, 
             groupCount: groups.count,
             canDeleteFiles: canDeleteFiles(camera),
             canEject: canEject(camera),
-            connectionState: isComplete
+            connectionState: (isComplete || record.descriptor.connectionState == .ready)
                 ? .ready
                 : .cataloging(percent: Int(camera.contentCatalogPercentCompleted))
         )

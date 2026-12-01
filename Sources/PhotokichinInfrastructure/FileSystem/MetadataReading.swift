@@ -54,7 +54,15 @@ struct GenericMetadataExtraction: Sendable {
         let tiff = nestedDictionary(properties["{TIFF}"])
         let gps = nestedDictionary(properties["{GPS}"])
         let dateString = stringValue(exif["DateTimeOriginal"]) ?? stringValue(exif["DateTimeDigitized"])
-        let date = parseExifDate(dateString)
+        let localDate = parseExifDate(dateString)
+        let offsetKey = exif["DateTimeOriginal"] == nil ? "OffsetTimeDigitized" : "OffsetTimeOriginal"
+        var date = localDate
+        if let dateString, let offset = stringValue(exif[offsetKey]), offset.range(of: #"^[+-]\d{2}:\d{2}$"#, options: .regularExpression) != nil {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ssXXXXX"
+            date = formatter.date(from: dateString + offset) ?? localDate
+        }
         let make = stringValue(tiff["Make"])
         let model = stringValue(tiff["Model"])
         let lens = stringValue(exif["LensModel"])
@@ -69,7 +77,7 @@ struct GenericMetadataExtraction: Sendable {
         let width = intValue(properties["PixelWidth"] ?? properties["ImageWidth"])
         let height = intValue(properties["PixelHeight"] ?? properties["ImageHeight"])
 
-        let metadata = PhotoMetadata(
+        var metadata = PhotoMetadata(
             captureDate: date,
             cameraMake: make,
             cameraModel: model,
@@ -85,6 +93,7 @@ struct GenericMetadataExtraction: Sendable {
             pixelWidth: width,
             pixelHeight: height
         )
+        metadata.captureLocalDate = localDate
         let context = MetadataEnrichmentContext(
             filename: filename,
             standardMake: make,

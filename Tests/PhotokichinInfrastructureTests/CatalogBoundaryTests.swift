@@ -212,7 +212,7 @@ struct CatalogBoundaryTests {
         let root = temporaryRoot(named: "catalog-source-migration-boundaries")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let sourceRoot = URL(fileURLWithPath: "/Volumes/EOS_DIGITAL")
+        let sourceRoot = root.appendingPathComponent("card", isDirectory: true)
         let volumeUUID = "ABCDEF01-2345-6789-ABCD-EF0123456789"
         let successSource = sourceRoot.appendingPathComponent("DCIM/100EOS_R/IMG_SUCCESS.JPG")
         let conflictSource = sourceRoot.appendingPathComponent("DCIM/100EOS_R/IMG_CONFLICT.JPG")
@@ -237,6 +237,8 @@ struct CatalogBoundaryTests {
         try record(store, sourceKey: conflictNew, destination: conflictNewDestination, data: Data("conflict-new".utf8))
         try record(store, sourceKey: otherCardLegacy, destination: otherDestination, data: Data("other-card".utf8))
 
+        try FileManager.default.createDirectory(at: successSource.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("success".utf8).write(to: successSource)
         let successGroup = migrationGroup(url: successSource)
         let conflictGroup = migrationGroup(url: conflictSource)
         let result = try store.migrateSourceIdentities(
@@ -266,7 +268,8 @@ struct CatalogBoundaryTests {
         let backupCatalog = backupCatalogDirectory.appendingPathComponent("catalog.sqlite")
         try FileManager.default.copyItem(at: backupURL, to: backupCatalog)
         let backupStore = try InfrastructureTestSupport.catalogStore(libraryRoot: backupRoot)
-        #expect(backupStore.isImported(sourceKey: successLegacy, variant: .renderedImage), "the pre-migration backup must contain the legacy row")
+        #expect(backupStore.importedDestination(sourceKey: successLegacy, variant: .renderedImage) != nil, "the pre-migration backup must contain the legacy row")
+        #expect(!backupStore.isImported(sourceKey: successLegacy, variant: .renderedImage), "a database-only copy has no verified photo")
         #expect(!backupStore.isImported(sourceKey: successNew, variant: .renderedImage), "the pre-migration backup must not contain the new source identity")
     }
 

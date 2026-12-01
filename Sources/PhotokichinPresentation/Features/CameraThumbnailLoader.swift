@@ -49,6 +49,7 @@ final class CameraThumbnailCoordinator {
     }
 
     private let cameraMonitor: any CameraMonitoring
+    private var quiescing = false
     private let maxConcurrentLoads = 1
     private var nextSequence: UInt64 = 0
     private let cache = NSCache<CacheKey, NSImage>()
@@ -69,7 +70,7 @@ final class CameraThumbnailCoordinator {
         priority: ThumbnailRequestPriority,
         onImage: @escaping (NSImage?) -> Void
     ) -> UUID? {
-        guard let reference = group.cameraReference,
+        guard !quiescing, let reference = group.cameraReference,
               let asset = reference.asset(for: .renderedImage) ?? reference.asset(for: .raw) else {
             onImage(nil)
             return nil
@@ -110,6 +111,19 @@ final class CameraThumbnailCoordinator {
             request.observers.removeValue(forKey: observationID)
             if request.observers.isEmpty { queued.remove(at: index) }
         }
+        pump()
+    }
+
+    func quiesce() async {
+        quiescing = true
+        let pending = active.values.compactMap(\.task)
+        cancelAll()
+        for task in pending { _ = await task.value }
+        active.removeAll()
+    }
+
+    func resumeAfterQuiesce() {
+        quiescing = false
         pump()
     }
 
@@ -200,7 +214,7 @@ final class CameraThumbnailCoordinator {
     }
 
     private func pump() {
-        while active.count < maxConcurrentLoads, !queued.isEmpty {
+        while !quiescing, active.count < maxConcurrentLoads, !queued.isEmpty {
             queued.sort {
                 if $0.priority.rawValue != $1.priority.rawValue {
                     return $0.priority.rawValue > $1.priority.rawValue

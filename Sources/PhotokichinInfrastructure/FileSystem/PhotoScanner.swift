@@ -19,8 +19,8 @@ struct PhotoScanner: PhotoScanning {
         initialPresentationBatchSize: Int,
         initialPresentationGroupTarget: Int,
         progress: (@Sendable ([PhotoGroup], Int) -> Void)?
-    ) -> [PhotoGroup] {
-        Self.scan(
+    ) throws -> [PhotoGroup] {
+        try Self.scan(
             root: root,
             initialPresentationBatchSize: initialPresentationBatchSize,
             initialPresentationGroupTarget: initialPresentationGroupTarget,
@@ -37,17 +37,19 @@ struct PhotoScanner: PhotoScanning {
         progress: @escaping @Sendable ([PhotoGroup], Int) -> Void,
         classifier: any MediaFormatClassifying,
         traversalPolicy: FilesystemTraversalPolicy
-    ) -> [PhotoGroup] {
+    ) throws -> [PhotoGroup] {
         // Ask the card for file attributes only after the extension identifies
         // a photo or movie. Removable media can contain thousands of control
         // and sidecar files, and each resourceValues call can be a separate
         // round trip to the card reader.
         let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
+        var scanError: Error?
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return [] }
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { _, error in scanError = error; return false }
+        ) else { throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: root.path]) }
 
         var groups: [String: PhotoGroup] = [:]
         var supportedFileCount = 0
@@ -71,28 +73,21 @@ struct PhotoScanner: PhotoScanning {
                   values.isRegularFile == true else { continue }
 
             supportedFileCount += 1
-            let key = url.deletingPathExtension().standardizedFileURL.path
-            let fallbackDate = values.contentModificationDate
-            var group = groups[key] ?? PhotoGroup(
-                id: key,
-                basename: url.deletingPathExtension().lastPathComponent,
-                directory: url.deletingLastPathComponent(),
-                renderedImageURL: nil,
-                rawURL: nil,
-                movieURL: nil,
-                captureDate: fallbackDate,
-                metadata: .empty,
-                importedRenderedImage: false,
-                importedRAW: false,
-                isMetadataLoaded: false
-            )
-
-            switch variant {
-            case .renderedImage: group.renderedImageURL = url
-            case .raw: group.rawURL = url
-            case .movie: group.movieURL = url
+            let stem = url.deletingPathExtension().standardizedFileURL.path
+            var group = groups[stem] ?? Self.photoGroup(id: stem, url: url, date: values.contentModificationDate)
+            var primary = url
+            if let existing = group.url(for: variant), existing != url {
+                // Keep the conventional JPEG/RAW pair together regardless of directory order.
+                let preferred = SourceIdentity.prefers(url, over: existing, variant: variant)
+                let extra = preferred ? existing : url
+                primary = preferred ? url : existing
+                let id = "file:" + extra.standardizedFileURL.path
+                var single = Self.photoGroup(id: id, url: extra, date: (try? extra.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate)
+                single.setFile(extra, for: variant)
+                groups[id] = single
             }
-            groups[key] = group
+            group.setFile(primary, for: variant)
+            groups[stem] = group
 
             // Build the initial list one renderable grid row at a time. Both
             // the row width and the upper bound come from the measured list
@@ -113,9 +108,16 @@ struct PhotoScanner: PhotoScanning {
             }
         }
 
+        if let scanError { throw scanError }
         let result = sortedGroups(groups)
         progress(result, supportedFileCount)
         return result
+    }
+
+    private static func photoGroup(id: String, url: URL, date: Date?) -> PhotoGroup {
+        PhotoGroup(id: id, basename: url.deletingPathExtension().lastPathComponent,
+                   directory: url.deletingLastPathComponent(), renderedImageURL: nil, rawURL: nil, movieURL: nil,
+                   captureDate: date, metadata: .empty, importedRenderedImage: false, importedRAW: false, isMetadataLoaded: false)
     }
 
     private static func sortedGroups(_ groups: [String: PhotoGroup]) -> [PhotoGroup] {

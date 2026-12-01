@@ -32,30 +32,16 @@ extension AppModel {
 
     var viewerPositionText: String {
         guard let viewerGroup,
-              let index = displayGroups.firstIndex(where: { $0.id == viewerGroup.id }) else { return "" }
+              let index = navigationPositionByID[viewerGroup.id]?.flatIndex else { return "" }
         return "\(index + 1) / \(displayGroups.count)"
     }
 
     var viewerNeighborGroups: [PhotoGroup] {
         guard let viewerGroup,
-              let index = displayGroups.firstIndex(where: { $0.id == viewerGroup.id }) else { return [] }
+              let index = navigationPositionByID[viewerGroup.id]?.flatIndex else { return [] }
         return [index - 1, index + 1]
             .filter { displayGroups.indices.contains($0) }
             .map { displayGroups[$0] }
-    }
-
-    var displayGroups: [PhotoGroup] {
-        navigationSections.flatMap { $0 }
-    }
-
-    /// The exact photo order rendered by PhotoListView. A date containing
-    /// multiple import states is rendered as contiguous state runs without
-    /// changing chronology, so keyboard navigation uses those same runs.
-    var navigationSections: [[PhotoGroup]] {
-        filteredGroupedPhotos.flatMap { day, photos -> [[PhotoGroup]] in
-            let clusters = PhotoImportCluster.preservingOrder(dateKey: day, photos: photos)
-            return clusters.count > 1 ? clusters.map(\.photos) : [photos]
-        }
     }
 
     var isLibraryView: Bool {
@@ -106,12 +92,12 @@ extension AppModel {
     }
 
     var labelTargetGroups: [PhotoGroup] {
-        let candidates = selectedGroups.isEmpty ? focusedGroups : selectedGroups
+        let candidates = contextLabelGroupID.map { groupByID[$0].map { [$0] } ?? [] } ?? (selectedGroups.isEmpty ? focusedGroups : selectedGroups)
         return candidates.filter { $0.photoID != nil && $0.libraryAssetStatus != .unregistered && $0.libraryAssetStatus != .notApplicable }
     }
 
     var excludedLabelTargetCount: Int {
-        let candidates = selectedGroups.isEmpty ? focusedGroups : selectedGroups
+        let candidates = contextLabelGroupID.map { groupByID[$0].map { [$0] } ?? [] } ?? (selectedGroups.isEmpty ? focusedGroups : selectedGroups)
         return candidates.count - labelTargetGroups.count
     }
 
@@ -183,7 +169,7 @@ extension AppModel {
 
     func rebuildFilteredPhotos() {
         let matchingPhotoIDs: Set<String>? = activeLabelIDs.isEmpty ? nil : activeLabelIDs
-            .compactMap { photoIDsByLabelID[$0] }
+            .map { photoIDsByLabelID[$0] ?? [] }
             .sorted { $0.count < $1.count }
             .reduce(nil as Set<String>?) { partial, next in
                 partial.map { $0.intersection(next) } ?? next
@@ -200,6 +186,17 @@ extension AppModel {
             return filteredPhotos.isEmpty ? nil : (day, filteredPhotos)
         }
 
+        rebuildNavigation()
+        listContentRevision &+= 1
+    }
+
+    func rebuildNavigation() {
+        navigationSections = filteredGroupedPhotos.flatMap { day, photos -> [[PhotoGroup]] in
+            let clusters = PhotoImportCluster.preservingOrder(dateKey: day, photos: photos)
+            guard clusters.count > 1 else { return [photos] }
+            return clusters.filter { !collapsedClusterIDs.contains($0.id) }.map(\.photos)
+        }
+        displayGroups = navigationSections.flatMap { $0 }
         navigationPositionByID.removeAll(keepingCapacity: true)
         var flatIndex = 0
         for (section, photos) in navigationSections.enumerated() {
@@ -212,7 +209,6 @@ extension AppModel {
                 flatIndex += 1
             }
         }
-        listContentRevision &+= 1
     }
 
     func handleFilterChange() {

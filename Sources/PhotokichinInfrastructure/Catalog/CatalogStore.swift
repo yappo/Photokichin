@@ -50,20 +50,10 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
             } else {
                 try createSchema()
             }
-        } catch AppError.catalogMigrationRequired {
-            closeDatabase()
-            throw AppError.catalogMigrationRequired(catalogURL)
+            try prepareLibraryLocation()
         } catch {
             closeDatabase()
-            let backupURL = catalogURL.deletingLastPathComponent()
-                .appendingPathComponent("catalog.corrupt-\(Int(Date().timeIntervalSince1970)).sqlite")
-            if FileManager.default.fileExists(atPath: catalogURL.path) {
-                try? FileManager.default.moveItem(at: catalogURL, to: backupURL)
-            }
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: catalogURL.path + "-wal"))
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: catalogURL.path + "-shm"))
-            try open()
-            try createSchema()
+            throw error
         }
     }
 
@@ -121,8 +111,9 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
     func libraryAssetStatus(for url: URL) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let path = url.standardizedFileURL.path
+        guard FileManager.default.fileExists(atPath: path) else { return false }
         if exists(path: path, in: "imported_files", predicate: "file_state IN ('present', 'moved')") { return true }
-        return exists(path: path, in: "library_assets", predicate: nil)
+        return exists(path: path, in: "library_assets", predicate: "NOT EXISTS (SELECT 1 FROM catalog_issues WHERE source_key = library_assets.asset_key AND status = 'open')")
     }
 
     func contentRecord(for url: URL, variant: AssetVariant) -> CatalogContentRecord? {
@@ -307,10 +298,25 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
             sqlite3_bind_double(statement, 11, now)
             sqlite3_bind_double(statement, 12, now)
             guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError.cannotOpenCatalog(catalogURL) }
-            resolveIssues(sourceKey: record.sourceKey, variant: record.variant, legacySourceKey: record.legacySourceKey)
+            try resolveIssues(sourceKey: record.sourceKey, variant: record.variant, legacySourceKey: record.legacySourceKey)
         }
         guard sqlite3_exec(database, "COMMIT;", nil, nil, nil) == SQLITE_OK else { throw AppError.cannotOpenCatalog(catalogURL) }
         committed = true
+    }
+
+    private struct RegistrationStamp: Equatable {
+        let size: Int64
+        let modified: Date
+        let inode: UInt64
+
+        init(url: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard let size = attributes[.size] as? NSNumber, let modified = attributes[.modificationDate] as? Date,
+                  let inode = attributes[.systemFileNumber] as? NSNumber else { throw CocoaError(.fileReadUnknown) }
+            self.size = size.int64Value
+            self.modified = modified
+            self.inode = inode.uint64Value
+        }
     }
 
     func registerLibraryAssets(_ groups: [PhotoGroup]) throws {
@@ -318,6 +324,11 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
             [(AssetVariant.renderedImage, group.renderedImageURL), (AssetVariant.raw, group.rawURL)].compactMap { variant, url in url.map { (variant, $0, group.photoID) } }
         }
         guard !files.isEmpty else { return }
+        let verified = try files.map { variant, url, photoID in
+            let stamp = try RegistrationStamp(url: url)
+            let hash = try hashFile(url)
+            return (variant, url, photoID, stamp, hash)
+        }
         lock.lock(); defer { lock.unlock() }
         guard sqlite3_exec(database, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else { throw AppError.cannotOpenCatalog(catalogURL) }
         var committed = false
@@ -330,8 +341,15 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         guard let statement = prepare(sql) else { throw AppError.cannotOpenCatalog(catalogURL) }
         defer { sqlite3_finalize(statement) }
         let now = Date().timeIntervalSince1970
-        for (variant, url, preferredPhotoID) in files {
-            guard FileManager.default.fileExists(atPath: url.path), let hash = try? hashFile(url), let size = try? fileSize(url) else { continue }
+        for (variant, url, preferredPhotoID, stamp, hash) in verified {
+            try Task.checkCancellation()
+            guard try RegistrationStamp(url: url) == stamp else { throw AppError.copyConflict(url) }
+            let size = stamp.size
+            if let previous = singleText("SELECT sha256 FROM library_assets WHERE path = ? AND variant = ?;",
+                                         values: [url.standardizedFileURL.path, variant.rawValue]),
+               !previous.isEmpty, previous != hash {
+                throw AppError.copyConflict(url)
+            }
             sqlite3_reset(statement); sqlite3_clear_bindings(statement)
             let photoID = try resolvePhotoIDLocked(for: url, preferredPhotoID: preferredPhotoID)
             let filenameKey = FilenameIdentity.key(for: url.lastPathComponent) ?? ""
@@ -352,42 +370,32 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
 
     func inspectLibrary() throws -> CatalogInspectionResult {
         lock.lock(); defer { lock.unlock() }
-        guard !Task.isCancelled else { throw CancellationError() }
+        return try inspectLocked(full: false)
+    }
+
+    private func inspectLocked(full: Bool) throws -> CatalogInspectionResult {
+        try Task.checkCancellation()
         let files = photoFiles(in: libraryRoot)
         guard !Task.isCancelled else { throw CancellationError() }
         let byName = Dictionary(grouping: files) { "\($0.deletingPathExtension().lastPathComponent.lowercased()):\($0.pathExtension.lowercased())" }
+        try beginTransactionLocked()
+        defer { if sqlite3_get_autocommit(database) == 0 { sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+        let previousConflicts = Set(issuesLocked().filter { $0.issueType == "conflict" || $0.issueType == "unverified" }.map { $0.sourceKey + "|" + $0.variant.rawValue })
         try exec("DELETE FROM catalog_issues WHERE status = 'open';")
 
         let records = importedRows()
         for record in records {
             guard !Task.isCancelled else { throw CancellationError() }
             let knownPath = record.destinationURL.standardizedFileURL
-            if FileManager.default.fileExists(atPath: knownPath.path) {
-                let currentSize = (try? fileSize(knownPath)) ?? -1
-                // A normal library inspection is deliberately cheap. The
-                // import path already verified the SHA-256, so an existing
-                // file with the recorded size is considered unchanged. Full
-                // hashing remains available through integrityReport() and is
-                // still used for moved-file candidates below.
-                if record.fileSize > 0, currentSize == record.fileSize {
-                    updateImportedState(record, state: "present", verifiedAt: Date())
-                    continue
+            let verify = full || previousConflicts.contains(record.sourceKey + "|" + record.variant.rawValue)
+            let problem = try verificationProblem(at: knownPath, expectedSize: record.fileSize, sha256: record.sha256, verifyHash: verify)
+            if problem != "missing" {
+                try updateImportedState(record, state: problem == nil ? "present" : "conflict", verifiedAt: Date())
+                if let problem {
+                    try addIssue(record: record, type: problem, candidate: nil)
+                } else if record.fileSize == 0 {
+                    try updateImportedFileSize(record, size: fileSize(knownPath))
                 }
-
-                // Records created by an older catalog may not have a stored
-                // size. Hash those once, then populate the size so subsequent
-                // inspections use the cheap path.
-                if record.fileSize == 0,
-                   let currentHash = try? hashFile(knownPath),
-                   !record.sha256.isEmpty,
-                   currentHash == record.sha256 {
-                    updateImportedFileSize(record, size: currentSize)
-                    updateImportedState(record, state: "present", verifiedAt: Date())
-                    continue
-                }
-
-                updateImportedState(record, state: "conflict", verifiedAt: Date())
-                addIssue(record: record, type: "conflict", candidate: nil)
                 continue
             }
 
@@ -398,34 +406,45 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
                 }
             var matched: URL?
             for candidate in candidates where (try? hashFile(candidate)) == record.sha256 { matched = candidate; break }
-            updateImportedState(record, state: "missing", verifiedAt: Date())
-            addIssue(record: record, type: matched == nil ? "missing" : "candidate", candidate: matched)
+            try updateImportedState(record, state: "missing", verifiedAt: Date())
+            try addIssue(record: record, type: matched == nil ? "missing" : "candidate", candidate: matched)
         }
 
         for asset in libraryAssetRows() {
             guard !Task.isCancelled else { throw CancellationError() }
-            if FileManager.default.fileExists(atPath: asset.path.path),
-               let currentSize = try? fileSize(asset.path),
-               asset.fileSize > 0,
-               currentSize == asset.fileSize {
-                try? exec("UPDATE library_assets SET last_verified_at = ? WHERE asset_key = ?;", bindings: [.double(Date().timeIntervalSince1970), .text(asset.assetKey)])
-            } else if FileManager.default.fileExists(atPath: asset.path.path),
-                      asset.fileSize == 0,
-                      let currentSize = try? fileSize(asset.path),
-                      (try? hashFile(asset.path)) == asset.sha256 {
-                updateLibraryAssetFileSize(asset, size: currentSize)
-            } else {
-                let exists = FileManager.default.fileExists(atPath: asset.path.path)
-                addIssue(sourceKey: asset.assetKey, variant: asset.variant, lastKnownURL: asset.path, type: exists ? "conflict" : "missing", candidateURL: nil, expectedSize: asset.fileSize, expectedSHA256: asset.sha256)
+            let url = asset.path
+            let verify = full || previousConflicts.contains(asset.assetKey + "|" + asset.variant.rawValue)
+            if let problem = try verificationProblem(at: url, expectedSize: asset.fileSize, sha256: asset.sha256, verifyHash: verify) {
+                try addIssue(sourceKey: asset.assetKey, variant: asset.variant, lastKnownURL: url, type: problem,
+                             candidateURL: nil, expectedSize: asset.fileSize, expectedSHA256: asset.sha256)
+            } else if asset.fileSize == 0 {
+                try updateLibraryAssetFileSize(asset, size: fileSize(url))
             }
         }
 
-        let registeredPaths = Set(records.flatMap { [$0.destinationURL.standardizedFileURL.path] })
+        let registeredPaths = Set(records.map { $0.destinationURL.standardizedFileURL.path })
             .union(libraryAssetPaths())
         let unregisteredCount = files.filter { !registeredPaths.contains($0.standardizedFileURL.path) }.count
-        setMeta("last_inspection_at", String(Date().timeIntervalSince1970))
-        setMeta("unregistered_count", String(unregisteredCount))
+        try setMeta("last_inspection_at", String(Date().timeIntervalSince1970))
+        try setMeta("unregistered_count", String(unregisteredCount))
+        try Task.checkCancellation()
+        try commitTransactionLocked()
         return CatalogInspectionResult(summary: summaryLocked(), issues: issuesLocked())
+    }
+
+    private func verificationProblem(at url: URL, expectedSize: Int64, sha256: String, verifyHash: Bool) throws -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return "missing" }
+        do {
+            if verifyHash || expectedSize == 0 {
+                guard !sha256.isEmpty else { return "unverified" }
+                return try hashFile(url) == sha256 ? nil : "conflict"
+            }
+            return try fileSize(url) == expectedSize ? nil : "conflict"
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return "unverified"
+        }
     }
 
     func findCandidates(for issue: CatalogIssue, in root: URL) throws -> [URL] {
@@ -438,7 +457,7 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
             (issue.expectedSize == 0 || (try? fileSize($0)) == issue.expectedSize)
         }
         let matches = files.filter { (try? hashFile($0)) == issue.expectedSHA256 }
-        for candidate in matches { addIssue(sourceKey: issue.sourceKey, variant: issue.variant, lastKnownURL: issue.lastKnownURL, type: "candidate", candidateURL: candidate, expectedSize: issue.expectedSize, expectedSHA256: issue.expectedSHA256) }
+        for candidate in matches { try addIssue(sourceKey: issue.sourceKey, variant: issue.variant, lastKnownURL: issue.lastKnownURL, type: "candidate", candidateURL: candidate, expectedSize: issue.expectedSize, expectedSHA256: issue.expectedSHA256) }
         return matches
     }
 
@@ -448,6 +467,8 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         guard let hash = try? hashFile(candidateURL), hash == issue.expectedSHA256 else {
             throw AppError.transferFailed(candidateURL, NSError(domain: "Photokichin", code: 20, userInfo: [NSLocalizedDescriptionKey: "候補ファイルのSHA-256が一致しません"]))
         }
+        try beginTransactionLocked()
+        defer { if sqlite3_get_autocommit(database) == 0 { sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
         let now = Date().timeIntervalSince1970
         let photoID: String?
         if issue.sourceKey.hasPrefix("library:") {
@@ -461,18 +482,30 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         if let photoID, let stem = relativeStem(for: candidateURL) {
             try exec("UPDATE library_photos SET relative_stem = ? WHERE photo_id = ?;", bindings: [.text(stem), .text(photoID)])
         }
-        try exec("UPDATE catalog_issues SET status = 'resolved', resolved_at = ? WHERE issue_id = ?;", bindings: [.double(now), .int64(issueID)])
+        try resolveIssues(sourceKey: issue.sourceKey, variant: issue.variant)
+        try commitTransactionLocked()
     }
 
     func forget(issueID: Int64) throws {
         lock.lock(); defer { lock.unlock() }
         guard let issue = issueLocked(id: issueID) else { return }
-        if issue.sourceKey.hasPrefix("library:") {
-            try exec("DELETE FROM library_assets WHERE asset_key = ?;", bindings: [.text(issue.sourceKey)])
-        } else {
-            try exec("DELETE FROM imported_files WHERE source_key = ? AND variant = ?;", bindings: [.text(issue.sourceKey), .text(issue.variant.rawValue)])
+        try beginTransactionLocked()
+        defer { if sqlite3_get_autocommit(database) == 0 { sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+        let table = issue.sourceKey.hasPrefix("library:") ? "library_assets" : "imported_files"
+        let key = table == "library_assets" ? "asset_key" : "source_key"
+        let photoID = singleText("SELECT photo_id FROM \(table) WHERE \(key) = ? AND variant = ?;",
+                                 values: [issue.sourceKey, issue.variant.rawValue])
+        let bindings: [Binding] = [.text(issue.sourceKey), .text(issue.variant.rawValue)]
+        try exec("DELETE FROM \(table) WHERE \(key) = ? AND variant = ?;", bindings: bindings)
+        try exec("DELETE FROM catalog_issues WHERE source_key = ? AND variant = ?;", bindings: bindings)
+        if let photoID {
+            try exec("""
+                DELETE FROM library_photos WHERE photo_id = ?
+                AND NOT EXISTS (SELECT 1 FROM imported_files WHERE photo_id = library_photos.photo_id)
+                AND NOT EXISTS (SELECT 1 FROM library_assets WHERE photo_id = library_photos.photo_id);
+                """, bindings: [.text(photoID)])
         }
-        try exec("DELETE FROM catalog_issues WHERE issue_id = ?;", bindings: [.int64(issueID)])
+        try commitTransactionLocked()
     }
 
     func issues() -> [CatalogIssue] { lock.lock(); defer { lock.unlock() }; return issuesLocked() }
@@ -488,23 +521,16 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         guard !results.isEmpty else { return "SQLiteの整合性を確認できませんでした。" }
         guard results.allSatisfy({ $0 == "ok" }) else { return results.joined(separator: "\n") }
 
-        let imported = importedRows()
-        let missing = imported.filter { !FileManager.default.fileExists(atPath: $0.destinationURL.path) }.count
-        let mismatched = imported.filter { row in
-            guard FileManager.default.fileExists(atPath: row.destinationURL.path), let expected = try? hashFile(row.destinationURL), !row.sha256.isEmpty else { return false }
-            return expected != row.sha256
-        }.count
-        let assets = libraryAssetRows()
-        let missingAssets = assets.filter { !FileManager.default.fileExists(atPath: $0.path.path) }.count
-        let mismatchedAssets = assets.filter { row in
-            guard !row.sha256.isEmpty,
-                  FileManager.default.fileExists(atPath: row.path.path),
-                  let expected = try? hashFile(row.path) else { return false }
-            return expected != row.sha256
-        }.count
-        let filesystemProblems = missing + mismatched + missingAssets + mismatchedAssets
-        if filesystemProblems == 0 { return "ok" }
-        return "SQLiteは正常ですが、写真ファイルの不整合が\(filesystemProblems)件あります（欠落 \(missing + missingAssets)件、内容不一致 \(mismatched + mismatchedAssets)件）。"
+        do {
+            let result = try inspectLocked(full: true)
+            if result.issues.isEmpty { return "ok" }
+            let unverified = result.issues.filter { $0.issueType == "unverified" }.count
+            return "写真ファイルに問題があります（欠落 \(result.summary.missingCount + result.summary.candidateCount)件、内容不一致 \(result.summary.conflictCount)件、読み取り失敗または照合用ハッシュなし \(unverified)件）。問題一覧を確認してください。"
+        } catch is CancellationError {
+            return "完全検査を中断しました。"
+        } catch {
+            return "完全検査に失敗しました: \(error.localizedDescription)"
+        }
     }
 
     func backup(to destinationURL: URL) throws {
@@ -521,14 +547,14 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         sourceRoot: URL,
         volumeUUID: String
     ) throws -> SourceIdentityMigrationResult {
-        var mappings: [String: (newKey: String, components: SourceIdentity.Components, variant: AssetVariant)] = [:]
+        var mappings: [String: (newKey: String, components: SourceIdentity.Components, variant: AssetVariant, url: URL)] = [:]
         for group in groups {
             for (variant, url) in [(AssetVariant.renderedImage, group.renderedImageURL), (AssetVariant.raw, group.rawURL), (AssetVariant.movie, group.movieURL)].compactMap({ variant, url in url.map { (variant, $0) } }) {
-                let legacy = SourceIdentity.legacyKey(url: url, variant: variant)
+                let legacy = SourceIdentity.key(url: url, variant: variant, sourceRoot: nil, volumeUUID: nil)
                 guard let components = SourceIdentity.components(url: url, sourceRoot: sourceRoot, volumeUUID: volumeUUID) else { continue }
                 let newKey = SourceIdentity.key(url: url, variant: variant, sourceRoot: sourceRoot, volumeUUID: volumeUUID)
                 guard newKey != legacy else { continue }
-                mappings["\(legacy)\u{1F}\(variant.rawValue)"] = (newKey, components, variant)
+                mappings["\(legacy)\u{1F}\(variant.rawValue)"] = (newKey, components, variant, url)
             }
         }
 
@@ -545,7 +571,7 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
             let lookupKey = "\(row.sourceKey)\u{1F}\(row.variant.rawValue)"
             guard let mapping = mappings[lookupKey] else { continue }
             let targetLookupKey = "\(mapping.newKey)\u{1F}\(row.variant.rawValue)"
-            if existingKeys.contains(targetLookupKey) {
+            if existingKeys.contains(targetLookupKey) || row.sha256.isEmpty || (try? hashFile(mapping.url)) != row.sha256 {
                 conflictCount += 1
             } else {
                 pending.append((row.sourceKey, mapping.newKey, row.variant, mapping.components))
@@ -692,6 +718,79 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         let result = sqlite3_backup_step(backup, -1)
         let finishResult = sqlite3_backup_finish(backup)
         guard result == SQLITE_DONE, finishResult == SQLITE_OK else { throw AppError.cannotOpenCatalog(destinationURL) }
+    }
+
+    /// Schema v3 stores absolute paths. Bind them to the opened library on
+    /// relocation, including when both the original and its copy are online.
+    private func prepareLibraryLocation() throws {
+        if meta("library_root") == libraryRoot.path, meta("filename_source_keys") != nil { return }
+        try beginTransactionLocked()
+        defer { if sqlite3_get_autocommit(database) == 0 { sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+        try exec("CREATE INDEX IF NOT EXISTS imported_files_destination_idx ON imported_files(destination_path);")
+        try exec("CREATE INDEX IF NOT EXISTS library_assets_path_idx ON library_assets(path);")
+        if meta("filename_source_keys") == nil {
+            try upgradeFilenameKeys()
+            try exec("INSERT INTO catalog_meta(key,value) VALUES ('filename_source_keys','1');")
+        }
+        let current = libraryRoot.path
+        let previous = try meta("library_root") ?? inferLegacyLibraryRoot()
+        if let previous, previous != current {
+            let prefix = previous.hasSuffix("/") ? previous : previous + "/"
+            let replacement = current.hasSuffix("/") ? current : current + "/"
+            for (table, column) in [("imported_files", "destination_path"), ("library_assets", "path"),
+                                    ("catalog_issues", "last_known_path"), ("catalog_issues", "candidate_path")] {
+                try exec("""
+                    UPDATE \(table) SET \(column) = ? || substr(\(column), length(?) + 1)
+                    WHERE substr(\(column), 1, length(?)) = ?;
+                    """, bindings: [.text(replacement), .text(prefix), .text(prefix), .text(prefix)])
+            }
+        }
+        try exec("INSERT OR REPLACE INTO catalog_meta(key, value) VALUES ('library_root', ?);", bindings: [.text(current)])
+        try commitTransactionLocked()
+    }
+
+    private func upgradeFilenameKeys() throws {
+        for row in importedRows() {
+            guard (row.sourceKey.hasPrefix("/") || row.sourceKey.hasPrefix("volume:") || row.sourceKey.hasPrefix("camera:")),
+                  row.sourceKey.hasSuffix(":" + row.variant.rawValue) else { continue }
+            let name = singleText("SELECT source_filename FROM imported_files WHERE source_key = ? AND variant = ?;",
+                                  values: [row.sourceKey, row.variant.rawValue]) ?? row.destinationURL.lastPathComponent
+            let newKey = SourceIdentity.filenameKey(base: row.sourceKey, filename: name, variant: row.variant)
+            guard newKey != row.sourceKey else { continue }
+            let args: [Binding] = [.text(newKey), .text(row.sourceKey), .text(row.variant.rawValue)]
+            try exec("UPDATE imported_files SET source_key = ? WHERE source_key = ? AND variant = ?;", bindings: args)
+            try exec("UPDATE catalog_issues SET source_key = ? WHERE source_key = ? AND variant = ?;", bindings: args)
+        }
+    }
+
+    private func inferLegacyLibraryRoot() throws -> String? {
+        // A resolved external relink may retain the old relative stem. Its
+        // original recorded location is the evidence for the library root.
+        let sql = """
+            SELECT COALESCE((SELECT i.last_known_path FROM catalog_issues i
+                WHERE i.source_key = f.key AND i.variant = f.variant AND i.status = 'resolved'
+                ORDER BY i.issue_id LIMIT 1), f.path), p.relative_stem, f.path
+            FROM (SELECT source_key AS key, variant, destination_path AS path, photo_id FROM imported_files
+                  UNION ALL SELECT asset_key, variant, path, photo_id FROM library_assets) f
+            JOIN library_photos p ON f.photo_id = p.photo_id;
+            """
+        guard let statement = prepare(sql) else { throw AppError.cannotOpenCatalog(catalogURL) }
+        defer { sqlite3_finalize(statement) }
+        var roots = Set<String>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = text(statement, column: 0), let stem = text(statement, column: 1),
+                  let currentPath = text(statement, column: 2) else { continue }
+            let suffix = "/" + stem.precomposedStringWithCanonicalMapping
+            for candidate in [path, currentPath] {
+                let fullStem = (candidate as NSString).deletingPathExtension.precomposedStringWithCanonicalMapping
+                guard fullStem.hasSuffix(suffix) else { continue }
+                let root = String(fullStem.dropLast(suffix.count))
+                roots.insert(root.isEmpty ? "/" : root)
+                break
+            }
+        }
+        guard roots.count <= 1 else { throw AppError.catalogMigrationRequired(catalogURL) }
+        return roots.first
     }
 
     private func createSchema() throws {
@@ -934,8 +1033,8 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
             conflictCount: count("SELECT COUNT(*) FROM catalog_issues WHERE status = 'open' AND issue_type = 'conflict'"))
     }
 
-    private func addIssue(record: ImportedRow, type: String, candidate: URL?) {
-        try? exec(
+    private func addIssue(record: ImportedRow, type: String, candidate: URL?) throws {
+        try exec(
             "INSERT OR IGNORE INTO catalog_issues(source_key, variant, source_volume_uuid, source_relative_path, issue_type, last_known_path, candidate_path, expected_size, expected_sha256, status, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?);",
             bindings: [
                 .text(record.sourceKey),
@@ -952,31 +1051,31 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         )
     }
 
-    private func addIssue(sourceKey: String, variant: AssetVariant, lastKnownURL: URL, type: String, candidateURL: URL?, expectedSize: Int64, expectedSHA256: String) {
-        try? exec("INSERT OR IGNORE INTO catalog_issues(source_key, variant, issue_type, last_known_path, candidate_path, expected_size, expected_sha256, status, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?);", bindings: [.text(sourceKey), .text(variant.rawValue), .text(type), .text(lastKnownURL.path), candidateURL.map { .text($0.path) } ?? .null, .int64(expectedSize), .text(expectedSHA256), .double(Date().timeIntervalSince1970)])
+    private func addIssue(sourceKey: String, variant: AssetVariant, lastKnownURL: URL, type: String, candidateURL: URL?, expectedSize: Int64, expectedSHA256: String) throws {
+        try exec("INSERT OR IGNORE INTO catalog_issues(source_key, variant, issue_type, last_known_path, candidate_path, expected_size, expected_sha256, status, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?);", bindings: [.text(sourceKey), .text(variant.rawValue), .text(type), .text(lastKnownURL.path), candidateURL.map { .text($0.path) } ?? .null, .int64(expectedSize), .text(expectedSHA256), .double(Date().timeIntervalSince1970)])
     }
 
-    private func resolveIssues(sourceKey: String, variant: AssetVariant, legacySourceKey: String? = nil) {
+    private func resolveIssues(sourceKey: String, variant: AssetVariant, legacySourceKey: String? = nil) throws {
         if let legacySourceKey, legacySourceKey != sourceKey {
-            try? exec(
+            try exec(
                 "UPDATE catalog_issues SET status = 'resolved', resolved_at = ? WHERE variant = ? AND source_key IN (?, ?) AND status = 'open';",
                 bindings: [.double(Date().timeIntervalSince1970), .text(variant.rawValue), .text(sourceKey), .text(legacySourceKey)]
             )
         } else {
-            try? exec("UPDATE catalog_issues SET status = 'resolved', resolved_at = ? WHERE source_key = ? AND variant = ? AND status = 'open';", bindings: [.double(Date().timeIntervalSince1970), .text(sourceKey), .text(variant.rawValue)])
+            try exec("UPDATE catalog_issues SET status = 'resolved', resolved_at = ? WHERE source_key = ? AND variant = ? AND status = 'open';", bindings: [.double(Date().timeIntervalSince1970), .text(sourceKey), .text(variant.rawValue)])
         }
     }
 
-    private func updateImportedState(_ row: ImportedRow, state: String, verifiedAt: Date) {
-        try? exec("UPDATE imported_files SET file_state = ?, last_verified_at = ? WHERE source_key = ? AND variant = ?;", bindings: [.text(state), .double(verifiedAt.timeIntervalSince1970), .text(row.sourceKey), .text(row.variant.rawValue)])
+    private func updateImportedState(_ row: ImportedRow, state: String, verifiedAt: Date) throws {
+        try exec("UPDATE imported_files SET file_state = ?, last_verified_at = ? WHERE source_key = ? AND variant = ?;", bindings: [.text(state), .double(verifiedAt.timeIntervalSince1970), .text(row.sourceKey), .text(row.variant.rawValue)])
     }
 
-    private func updateImportedFileSize(_ row: ImportedRow, size: Int64) {
-        try? exec("UPDATE imported_files SET file_size = ? WHERE source_key = ? AND variant = ?;", bindings: [.int64(size), .text(row.sourceKey), .text(row.variant.rawValue)])
+    private func updateImportedFileSize(_ row: ImportedRow, size: Int64) throws {
+        try exec("UPDATE imported_files SET file_size = ? WHERE source_key = ? AND variant = ?;", bindings: [.int64(size), .text(row.sourceKey), .text(row.variant.rawValue)])
     }
 
-    private func updateLibraryAssetFileSize(_ row: LibraryAssetRow, size: Int64) {
-        try? exec("UPDATE library_assets SET file_size = ?, last_verified_at = ? WHERE asset_key = ?;", bindings: [.int64(size), .double(Date().timeIntervalSince1970), .text(row.assetKey)])
+    private func updateLibraryAssetFileSize(_ row: LibraryAssetRow, size: Int64) throws {
+        try exec("UPDATE library_assets SET file_size = ?, last_verified_at = ? WHERE asset_key = ?;", bindings: [.int64(size), .double(Date().timeIntervalSince1970), .text(row.assetKey)])
     }
 
     private func libraryAssetPaths() -> Set<String> {
@@ -1001,7 +1100,10 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         }
     }
 
-    private func assetKey(path: URL, variant: AssetVariant) -> String { "library:\(path.standardizedFileURL.path):\(variant.rawValue)" }
+    private func assetKey(path: URL, variant: AssetVariant) -> String {
+        singleText("SELECT asset_key FROM library_assets WHERE path = ? AND variant = ? LIMIT 1;",
+                   values: [path.standardizedFileURL.path, variant.rawValue]) ?? "library:" + UUID().uuidString
+    }
 
     private func exists(path: String, in table: String, predicate: String?) -> Bool {
         let suffix = predicate.map { " AND \($0)" } ?? ""
@@ -1019,7 +1121,7 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         let bufferSize = 1024 * 1024
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { buffer.deallocate() }
-        while stream.hasBytesAvailable {
+        while true {
             if Task.isCancelled { throw CancellationError() }
             let read = stream.read(buffer, maxLength: bufferSize)
             if read < 0 { throw stream.streamError ?? AppError.transferFailed(url, NSError(domain: "Photokichin", code: 31)) }
@@ -1369,8 +1471,8 @@ final class CatalogStore: @unchecked Sendable, CatalogRepository {
         return text(statement, column: 0)
     }
 
-    private func setMeta(_ key: String, _ value: String) {
-        try? exec("INSERT INTO catalog_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;", bindings: [.text(key), .text(value)])
+    private func setMeta(_ key: String, _ value: String) throws {
+        try exec("INSERT INTO catalog_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;", bindings: [.text(key), .text(value)])
     }
 
     private func prepare(_ sql: String) -> OpaquePointer? {

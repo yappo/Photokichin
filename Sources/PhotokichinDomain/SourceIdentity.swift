@@ -20,6 +20,19 @@ package enum SourceIdentity {
         "\(url.deletingPathExtension().standardizedFileURL.path):\(variant.rawValue)"
     }
 
+    package static func prefers(_ lhs: URL, over rhs: URL, variant: AssetVariant) -> Bool {
+        let primary = variant == .movie ? "MOV" : variant.rawValue
+        let left = lhs.pathExtension.uppercased() == primary
+        let right = rhs.pathExtension.uppercased() == primary
+        return left == right ? lhs.path < rhs.path : left
+    }
+
+    package static func filenameKey(base: String, filename: String, variant: AssetVariant) -> String {
+        let ext = (filename as NSString).pathExtension.uppercased()
+        if ext.isEmpty || ext == (variant == .movie ? "MOV" : variant.rawValue) { return base }
+        return base + ":" + ext
+    }
+
     package static func key(
         url: URL,
         variant: AssetVariant,
@@ -27,9 +40,9 @@ package enum SourceIdentity {
         volumeUUID: String?
     ) -> String {
         guard let components = components(url: url, sourceRoot: sourceRoot, volumeUUID: volumeUUID) else {
-            return legacyKey(url: url, variant: variant)
+            return filenameKey(base: legacyKey(url: url, variant: variant), filename: url.lastPathComponent, variant: variant)
         }
-        return "volume:\(components.volumeUUID):\(components.relativePath):\(variant.rawValue)"
+        return filenameKey(base: "volume:\(components.volumeUUID):\(components.relativePath):\(variant.rawValue)", filename: url.lastPathComponent, variant: variant)
     }
 
     package static func components(url: URL, sourceRoot: URL?, volumeUUID: String?) -> Components? {

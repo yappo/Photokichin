@@ -18,8 +18,8 @@ package enum InfrastructureFactory {
             classifier: composition.mediaClassifier,
             traversalPolicy: composition.traversalPolicy
         )
-        let transfer = FileTransferService()
         let mediaReader = ImageIOMediaReader(pipeline: composition.metadataPipeline)
+        let transfer = FileTransferService(mediaReader: mediaReader)
         let volumeMonitor = VolumeMonitor()
         let cameraMonitor = CameraMonitor(
             classifier: composition.mediaClassifier,

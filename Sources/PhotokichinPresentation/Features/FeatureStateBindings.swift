@@ -12,6 +12,12 @@ extension AppModel {
             groupStateRevision &+= 1
         }
     }
+    func updateGroup(_ group: PhotoGroup, at index: Int) {
+        sourceBrowser.groups[index] = group
+        groupByID[group.id] = group
+        groupStateRevision &+= 1
+    }
+
     var groupedPhotos: [(String, [PhotoGroup])] {
         get { sourceBrowser.groupedPhotos }
         set { sourceBrowser.groupedPhotos = newValue }

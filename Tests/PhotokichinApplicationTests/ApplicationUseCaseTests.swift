@@ -169,6 +169,11 @@ private struct FolderNameCall: Sendable {
 }
 
 private final class TransferSpy: FileTransferring, Sendable {
+    func restoreFile(from source: URL, issue: CatalogIssue, catalog: any CatalogRepository, cancellation: ImportCancellationToken) throws {
+        try cancellation.check()
+        try catalog.relink(issueID: issue.id, to: issue.lastKnownURL)
+    }
+
     private struct State: Sendable {
         var importCalls: [ImportCall] = []
         var installCalls: [InstallCall] = []
@@ -374,12 +379,12 @@ private final class ProgressRecorder: Sendable {
 @Suite("Application use cases")
 struct ApplicationUseCaseTests {
     @Test("Browse delegates root, batch settings, target, and progress values")
-    func browseDelegatesAllArgumentsAndProgress() {
+    func browseDelegatesAllArgumentsAndProgress() throws {
         let root = URL(fileURLWithPath: "/tmp/application-browse-fixture")
         let group = makeGroup(id: "browse")
         let scanner = ScannerSpy(groups: [group])
         let progress = GroupProgressRecorder()
-        let result = BrowsePhotosUseCase(scanner: scanner).execute(
+        let result = try BrowsePhotosUseCase(scanner: scanner).execute(
             root: root,
             initialPresentationBatchSize: 7,
             initialPresentationGroupTarget: 11,

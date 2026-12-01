@@ -67,7 +67,7 @@ package final class AppModel {
 
     struct CancelledSourceProcessing {
         let scanTask: Task<Void, Never>?
-        let directoryScanTask: Task<[PhotoGroup], Never>?
+        let directoryScanTask: Task<[PhotoGroup], Error>?
         let scanStateTask: Task<Void, Never>?
         let scanStateWorkerTask: Task<[PhotoGroup]?, Never>?
         let catalogInspectionTask: Task<Void, Never>?
@@ -75,7 +75,7 @@ package final class AppModel {
         let catalogVerificationWorkerTask: Task<String?, Never>?
 
         func waitForIOToStop() async {
-            _ = await directoryScanTask?.value
+            _ = await directoryScanTask?.result
             _ = await scanStateWorkerTask?.value
             _ = await catalogInspectionWorkerTask?.value
             _ = await catalogVerificationWorkerTask?.value
@@ -101,11 +101,23 @@ package final class AppModel {
     var targetCatalog: (any CatalogRepository)?
     var groupByID: [String: PhotoGroup] = [:]
     var groupIndexByID: [String: Int] = [:]
+    var navigationSections: [[PhotoGroup]] = []
+    var displayGroups: [PhotoGroup] = []
+    var collapsedClusterIDs: Set<String> = [] {
+        didSet {
+            guard oldValue != collapsedClusterIDs else { return }
+            rebuildNavigation()
+            focusedIDs = focusedIDs.filter { navigationPositionByID[$0] != nil }
+            if focusedIDs.isEmpty { focusFirstVisiblePhoto() }
+        }
+    }
+    var contextLabelGroupID: String?
+    weak var viewerWindow: NSWindow?
     var navigationPositionByID: [String: NavigationPosition] = [:]
     var currentScanToken = UUID()
     var importStateRefreshToken = UUID()
     var scanTask: Task<Void, Never>?
-    var directoryScanTask: Task<[PhotoGroup], Never>?
+    var directoryScanTask: Task<[PhotoGroup], Error>?
     var scanStateTask: Task<Void, Never>?
     var scanStateWorkerTask: Task<[PhotoGroup]?, Never>?
     var importTask: Task<Void, Never>?
@@ -161,7 +173,7 @@ package final class AppModel {
         libraryURLs = savedLibraryPaths.map { URL(fileURLWithPath: $0) }
 
         let activeLibraryPath = defaults.string(forKey: "libraryURL")
-            ?? savedLibraryPaths.first
+            ?? (defaults.bool(forKey: "targetLibraryCleared") ? nil : savedLibraryPaths.first)
         if let activeLibraryPath {
             let url = URL(fileURLWithPath: activeLibraryPath)
             if FileManager.default.fileExists(atPath: url.path) {
@@ -200,7 +212,7 @@ package final class AppModel {
                     self.updateVisibleCameraCatalog(descriptor, groups: groups, isComplete: true)
                 case .catalogUpdated(let descriptor, let groups):
                     guard self.sourceCamera?.id == descriptor.id, !self.isBusy else { continue }
-                    self.updateVisibleCameraCatalog(descriptor, groups: groups, isComplete: false)
+                    self.updateVisibleCameraCatalog(descriptor, groups: groups, isComplete: !descriptor.isCataloging)
                 case .removed(let cameraID):
                     self.handleRemovedCamera(cameraID)
                 case .camerasChanged(let cameras):
@@ -258,7 +270,7 @@ package final class AppModel {
             // key belongs to that sheet while it is active; consuming arrows,
             // Return, Delete, Space, L, or Escape here would operate the photo
             // list behind the sheet and break ordinary text-field behavior.
-            let keyWindow = NSApp.keyWindow
+            let keyWindow = event.window ?? NSApp.keyWindow
             if keyWindow?.sheetParent != nil || NSApp.modalWindow != nil {
                 return event
             }
@@ -268,20 +280,23 @@ package final class AppModel {
                 return event
             }
 
+            let viewerHasInput = keyWindow != nil && keyWindow === self.viewerWindow
+            guard viewerHasInput || keyWindow === self.photoSelectionResponder?.window else { return event }
+
             if event.keyCode == 49 {
                 guard event.isARepeat == false else { return nil }
-                self.toggleViewer()
+                if viewerHasInput { self.closeViewer() }
+                else if let group = self.navigationFocusedGroup { self.openViewer(for: group) }
                 return nil
             }
 
             if event.charactersIgnoringModifiers?.lowercased() == "l",
                !event.modifierFlags.contains(.command), !event.isARepeat {
-                self.presentLabelPicker()
+                self.presentLabelPicker(for: viewerHasInput ? self.viewerGroup : nil)
                 return nil
             }
 
-            let viewerIsOpen = self.viewerGroupID != nil
-            if viewerIsOpen {
+            if viewerHasInput {
                 switch event.keyCode {
                 case 36, 76:
                     guard !event.isARepeat else { return nil }
@@ -315,43 +330,47 @@ package final class AppModel {
                 }
             }
 
+            if viewerHasInput, [115, 116, 119, 121, 123, 124, 125, 126].contains(event.keyCode),
+               let viewer = self.viewerGroup, self.navigationFocusedGroup?.id != viewer.id {
+                self.focus(viewer)
+            }
             if isPageDown {
                 self.moveFocusPage(direction: .down)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             }
             if isPageUp {
                 self.moveFocusPage(direction: .up)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             }
             if event.keyCode == 115 {
                 self.moveFocus(to: .beginning)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             }
             if event.keyCode == 119 {
                 self.moveFocus(to: .end)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             }
 
             switch event.keyCode {
             case 123:
                 self.moveFocus(direction: .left)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             case 124:
                 self.moveFocus(direction: .right)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             case 125:
                 self.moveFocus(direction: .down)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             case 126:
                 self.moveFocus(direction: .up)
-                if viewerIsOpen { self.syncViewerToNavigationFocus() }
+                if viewerHasInput { self.syncViewerToNavigationFocus() }
                 return nil
             case 36, 76:
                 guard !event.isARepeat else { return event }
@@ -369,6 +388,7 @@ package final class AppModel {
 
     func openViewer(for group: PhotoGroup) {
         viewerGroupID = group.id
+        viewerWindow?.makeKeyAndOrderFront(nil)
     }
 
     func toggleViewer() {
@@ -561,6 +581,8 @@ package final class AppModel {
     }
 
     func scan(url: URL, volume: MountedVolume? = nil) {
+        guard !isBusy else { return }
+        collapsedClusterIDs = []
         let cancelledProcessing = invalidateSourceProcessing()
         let token = currentScanToken
         sourceCamera = nil
@@ -655,14 +677,18 @@ package final class AppModel {
             // after the coordinator reopens.
             self.sourceURL = url
             self.sourceVolume = volume
-            if self.isLibraryView, self.catalog == nil {
+            if !self.isLibraryView {
+                self.catalog = self.targetCatalog
+                self.catalogSummary = self.catalog?.summary()
+                self.catalogIssues = self.catalog?.issues() ?? []
+            } else if self.catalog == nil {
                 self.catalog = try? self.useCases.openCatalog.execute(libraryRoot: url)
                 self.catalogSummary = self.catalog?.summary()
                 self.catalogIssues = self.catalog?.issues() ?? []
             }
 
             let directoryScanTask = Task.detached(priority: .userInitiated) {
-                self.useCases.browsePhotos.execute(
+                try self.useCases.browsePhotos.execute(
                     root: url,
                     initialPresentationBatchSize: initialPresentationBatchSize,
                     initialPresentationGroupTarget: initialPresentationGroupTarget,
@@ -670,7 +696,17 @@ package final class AppModel {
                 )
             }
             self.directoryScanTask = directoryScanTask
-            let scanned = await directoryScanTask.value
+            let scanned: [PhotoGroup]
+            do {
+                scanned = try await directoryScanTask.value
+            } catch {
+                guard self.currentScanToken == token else { return }
+                self.directoryScanTask = nil
+                self.isScanning = false
+                self.progressText = "読み取りに失敗しました: " + url.lastPathComponent
+                self.errorMessage = error.localizedDescription
+                return
+            }
             guard self.currentScanToken == token else { return }
             self.directoryScanTask = nil
             self.flushPendingMetadata()
@@ -737,6 +773,8 @@ package final class AppModel {
     }
 
     func scan(camera descriptor: CameraDescriptor) {
+        guard !isBusy else { return }
+        collapsedClusterIDs = []
         guard descriptor.isReady else {
             errorMessage = "カメラとの接続を準備しています。接続が完了すると写真一覧を開けます。"
             return
@@ -774,6 +812,9 @@ package final class AppModel {
         pendingRestoredLastFocusID = restoredState?.lastFocusedID
         sourceURL = cameraURL
         sourceVolume = nil
+        catalog = targetCatalog
+        catalogSummary = catalog?.summary()
+        catalogIssues = catalog?.issues() ?? []
         sourceCamera = descriptor
         isScanning = true
         progressText = cameraGroups.isEmpty
@@ -862,6 +903,7 @@ package final class AppModel {
         if let metadata {
             var merged = updated.metadata
             merged.captureDate = metadata.captureDate ?? merged.captureDate
+            merged.captureLocalDate = metadata.captureLocalDate ?? merged.captureLocalDate
             merged.cameraMake = metadata.cameraMake ?? merged.cameraMake
             merged.cameraModel = metadata.cameraModel ?? merged.cameraModel
             merged.lensModel = metadata.lensModel ?? merged.lensModel
@@ -881,7 +923,7 @@ package final class AppModel {
             }
         }
         updated.isMetadataLoaded = true
-        groups[index] = updated
+        updateGroup(updated, at: index)
         rebuildGroupedPhotos()
     }
 
@@ -990,6 +1032,7 @@ package final class AppModel {
     }
 
     private func persistLibrarySelection() {
+        userDefaults.set(libraryURL == nil, forKey: "targetLibraryCleared")
         userDefaults.set(libraryURLs.map(\.path), forKey: "libraryURLs")
         if let libraryURL {
             userDefaults.set(libraryURL.path, forKey: "libraryURL")
@@ -1238,17 +1281,11 @@ package final class AppModel {
 
     func registerUnregisteredLibraryPhotos() {
         guard isLibraryView, let catalog else { return }
-        let candidates = groups.filter { $0.libraryAssetStatus != .registered }
+        let candidates = groups.filter { !$0.importableVariants.isEmpty && $0.libraryAssetStatus != .registered }
         guard !candidates.isEmpty else { progressText = "未登録の写真はありません"; return }
-        do {
+        performCatalogWork(catalog: catalog, message: "\(candidates.count)組を管理対象に登録しました") {
             try catalog.registerLibraryAssets(candidates)
-            groups = groups.map { withImportState($0) }
-            refreshLabelData()
-            catalogSummary = catalog.summary()
-            catalogIssues = catalog.issues()
-            rebuildGroupedPhotos()
-            progressText = "\(candidates.count)組を管理対象に登録しました"
-        } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     func relinkCatalogIssue(_ issue: CatalogIssue, to candidateURL: URL) {
@@ -1278,42 +1315,44 @@ package final class AppModel {
     }
 
     func recopyCatalogIssue(_ issue: CatalogIssue) {
-        guard let libraryURL = catalogRootURL, let catalog else { return }
+        guard let catalog else { return }
         let transfer = useCases.importPhotos
         guard let sourceGroup = groups.first(where: {
             guard let url = $0.url(for: issue.variant) else { return false }
             return transfer.sourceKey(for: $0, variant: issue.variant, sourceRoot: sourceURL, volumeUUID: sourceVolume?.volumeUUID) == issue.sourceKey ||
                 SourceIdentity.legacyKey(url: url, variant: issue.variant) == issue.sourceKey
-        }) else {
+        }), let source = sourceGroup.url(for: issue.variant) else {
             errorMessage = "元のSDカードまたは写真の入ったフォルダを開いてから再コピーしてください。"
             return
         }
         guard !isBusy else { return }
         isBusy = true
         progressText = "再コピー中…"
-        let template = importTemplate
-        let sourceRoot = sourceURL
-        let volumeUUID = sourceVolume?.volumeUUID
-        Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                try? transfer.execute(
-                    sourceGroup,
-                    to: libraryURL,
-                    template: template,
-                    catalog: catalog,
-                    cancellation: nil,
-                    sourceRoot: sourceRoot,
-                    volumeUUID: volumeUUID
-                )
-            }.value
-            guard let self else { return }
+        let token = currentScanToken
+        let cancellation = ImportCancellationToken()
+        importCancellation = cancellation
+        isCancellingImport = false
+        operationProgress = OperationProgress(title: "再コピー中", completedGroups: 0, totalGroups: 1, completedFiles: 0, totalFiles: 1)
+        importTask = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) {
+                try transfer.restoreFile(from: source, issue: issue, catalog: catalog, cancellation: cancellation)
+            }
+            let result = await worker.result
+            guard let self, self.currentScanToken == token else { return }
+            self.importCancellation = nil
+            self.importTask = nil
             self.isBusy = false
-            if let result, result.failedCount == 0 {
-                self.catalogIssues = catalog.issues()
-                self.catalogSummary = catalog.summary()
-                self.progressText = "再コピーしました"
-            } else {
-                self.errorMessage = result?.message ?? "再コピーに失敗しました。"
+            self.isCancellingImport = false
+            self.operationProgress = nil
+            if cancellation.isCancelled {
+                self.progressText = "再コピーを中断しました"
+                return
+            }
+            self.catalogIssues = catalog.issues()
+            self.catalogSummary = catalog.summary()
+            switch result {
+            case .success: self.progressText = "再コピーしました"
+            case .failure(let error): self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -1325,12 +1364,32 @@ package final class AppModel {
         panel.allowsMultipleSelection = false
         panel.message = "再リンク候補を探すフォルダを選択してください"
         guard panel.runModal() == .OK, let folder = panel.url, let catalog else { return }
-        do {
+        performCatalogWork(catalog: catalog, message: "候補を検索しました") {
             _ = try catalog.findCandidates(for: issue, in: folder)
-            catalogIssues = catalog.issues()
-            catalogSummary = catalog.summary()
-            progressText = "候補を検索しました"
-        } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func performCatalogWork(catalog: any CatalogRepository, message: String, work: @escaping @Sendable () throws -> Void) {
+        guard !isBusy else { return }
+        let token = currentScanToken
+        isBusy = true
+        Task {
+            let result = await Task.detached(priority: .utility, operation: work).result
+            guard currentScanToken == token else { return }
+            isBusy = false
+            switch result {
+            case .success:
+                catalogIssues = catalog.issues()
+                catalogSummary = catalog.summary()
+                refreshLabelData()
+                scheduleImportStateEnrichment(groups: groups, isLibraryView: isLibraryView, catalog: catalog,
+                    targetCatalog: targetCatalog, sourceRoot: sourceURL, targetRoot: libraryURL,
+                    volumeUUID: sourceVolume?.volumeUUID, token: token)
+                progressText = message
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     func backupCatalog(to destinationURL: URL) {
@@ -1343,6 +1402,7 @@ package final class AppModel {
 
     func verifyCatalog() {
         guard let catalog else { errorMessage = "カタログがありません。"; return }
+        let verificationToken = currentScanToken
         catalogInspectionTask?.cancel()
         catalogVerificationWorkerTask?.cancel()
         isCatalogInspecting = true
@@ -1353,6 +1413,12 @@ package final class AppModel {
             self?.catalogVerificationWorkerTask = worker
             guard let result = await worker.value else { return }
             guard let self else { return }
+            guard !Task.isCancelled, self.currentScanToken == verificationToken else { return }
+            self.catalogSummary = catalog.summary()
+            self.catalogIssues = catalog.issues()
+            self.scheduleImportStateEnrichment(groups: self.groups, isLibraryView: self.isLibraryView, catalog: catalog,
+                targetCatalog: self.targetCatalog, sourceRoot: self.sourceURL, targetRoot: self.libraryURL,
+                volumeUUID: self.sourceVolume?.volumeUUID, token: self.currentScanToken)
             self.progressText = result == "ok" ? "ファイルとSQLiteの完全検査が完了しました" : result
             self.isCatalogInspecting = false
             self.catalogVerificationWorkerTask = nil
@@ -1366,7 +1432,8 @@ package final class AppModel {
     }
 
     func importSelected(to destination: URL, template: String) {
-        guard !selectedGroups.isEmpty else { errorMessage = AppError.noSelectedPhotos.localizedDescription; return }
+        guard !isBusy else { return }
+        guard selectedGroups.contains(where: { !$0.importableVariants.isEmpty }) else { errorMessage = "取り込み可能な画像またはRAWを選択してください。"; return }
         if isCameraSource {
             importSelectedFromCamera(to: destination, template: template)
             return
@@ -1381,7 +1448,7 @@ package final class AppModel {
             let store = try useCases.openCatalog.execute(libraryRoot: destinationURL)
             catalog = store
             targetCatalog = store
-            let groupsToImport = selectedGroups
+            let groupsToImport = selectedGroups.filter { !$0.importableVariants.isEmpty }
             let sourceRoot = self.sourceURL
             let volumeUUID = self.sourceVolume?.volumeUUID
             let operationToken = currentScanToken
@@ -1480,7 +1547,9 @@ package final class AppModel {
                     self.progressText = "取り込みを中断しました（\(completed)/\(groupsToImport.count)組）"
                     return
                 }
-                let failures = results.filter { $0.failedCount > 0 }.count
+                let failedResults = results.filter { $0.failedCount > 0 }
+                let failures = failedResults.count
+                if !failedResults.isEmpty { self.errorMessage = failedResults.map(\.message).joined(separator: "\n") }
                 self.focusNextPendingImport()
                 self.progressText = failures == 0 ? "取り込みが完了しました" : "取り込み完了（一部失敗あり）"
             }
@@ -1507,7 +1576,7 @@ package final class AppModel {
             let store = try useCases.openCatalog.execute(libraryRoot: destinationURL)
             catalog = store
             targetCatalog = store
-            let groupsToImport = selectedGroups
+            let groupsToImport = selectedGroups.filter { !$0.importableVariants.isEmpty }
             let operationToken = currentScanToken
             let totalImportFiles = groupsToImport.reduce(0) { $0 + $1.importableVariants.count }
             operationProgress = OperationProgress(
@@ -1564,7 +1633,9 @@ package final class AppModel {
                     self.progressText = "取り込みを中断しました（\(completed)/\(groupsToImport.count)組）"
                     return
                 }
-                let failures = results.filter { $0.failedCount > 0 }.count
+                let failedResults = results.filter { $0.failedCount > 0 }
+                let failures = failedResults.count
+                if !failedResults.isEmpty { self.errorMessage = failedResults.map(\.message).joined(separator: "\n") }
                 self.focusNextPendingImport()
                 self.progressText = failures == 0 ? "取り込みが完了しました" : "取り込み完了（一部失敗あり）"
             }
@@ -1582,7 +1653,7 @@ package final class AppModel {
         catalog: any CatalogRepository,
         cancellation: ImportCancellationToken
     ) async -> ImportResult {
-        let date = group.metadata.captureDate ?? group.captureDate ?? Date()
+        let date = group.metadata.captureLocalDate ?? group.metadata.captureDate ?? group.captureDate ?? Date()
         let folderName = useCases.importPhotos.folderName(
             template: template,
             date: date,
@@ -1600,13 +1671,16 @@ package final class AppModel {
             for variant in group.importableVariants {
                 try cancellation.check()
                 guard let asset = group.cameraReference?.asset(for: variant) else { continue }
+                let requestedFilename = ".photokichin-partial-" + UUID().uuidString
+                let requestedURL = destinationDirectory.appendingPathComponent(requestedFilename)
+                defer { try? FileManager.default.removeItem(at: requestedURL) }
                 var partialURL: URL?
                 do {
                     partialURL = try await cameraMonitor.download(
                         group: group,
                         variant: variant,
                         to: destinationDirectory,
-                        filename: ".photokichin-partial-\(UUID().uuidString)"
+                        filename: requestedFilename
                     )
                     let destinationURL = destinationDirectory.appendingPathComponent(asset.filename)
                     let sourceKey = cameraMonitor.catalogSourceKey(for: group, variant: variant)
@@ -1664,7 +1738,7 @@ package final class AppModel {
         var updated = groups[index]
         if updated.importableVariants.contains(.renderedImage) { updated.importedRenderedImage = true }
         if updated.importableVariants.contains(.raw) { updated.importedRAW = true }
-        groups[index] = updated
+        updateGroup(updated, at: index)
         rebuildGroupedPhotos()
     }
 
@@ -1787,7 +1861,9 @@ package final class AppModel {
                     self.progressText = "ライブラリ間コピーを中断しました（\(completed)/\(groupsToCopy.count)組）"
                     return
                 }
-                let failures = results.filter { $0.failedCount > 0 }.count
+                let failedResults = results.filter { $0.failedCount > 0 }
+                let failures = failedResults.count
+                if !failedResults.isEmpty { self.errorMessage = failedResults.map(\.message).joined(separator: "\n") }
                 self.progressText = failures == 0
                     ? "\(targetRoot.lastPathComponent)へのコピーが完了しました"
                     : "\(targetRoot.lastPathComponent)へのコピー完了（一部失敗あり）"
@@ -1847,7 +1923,16 @@ package final class AppModel {
             metadataCoordinator.resumeAfterQuiesce()
             thumbnailServices.file.resumeAfterQuiesce()
             guard self.currentScanToken == operationToken else { return }
-            self.groups.removeAll { result.completedGroupIDs.contains($0.id) }
+            self.groups = self.groups.compactMap { group in
+                guard !result.completedGroupIDs.contains(group.id) else { return nil }
+                var remaining = group
+                for variant in group.importableVariants {
+                    if let url = group.url(for: variant), result.movedPaths.contains(url.standardizedFileURL.path) {
+                        remaining.setFile(nil, for: variant)
+                    }
+                }
+                return remaining
+            }
             self.rebuildGroupedPhotos()
             self.focusedIDs.subtract(result.completedGroupIDs)
             self.selectedIDs.subtract(result.completedGroupIDs)
@@ -1905,6 +1990,8 @@ package final class AppModel {
             await cancelledProcessing.waitForIOToStop()
             await self?.metadataCoordinator.quiesce()
             await self?.thumbnailServices.file.quiesce()
+            await self?.thumbnailServices.camera.quiesce()
+            defer { self?.thumbnailServices.camera.resumeAfterQuiesce() }
             guard let self, self.currentScanToken == operationToken else { return }
 
             var completedGroups = 0
@@ -2001,6 +2088,8 @@ package final class AppModel {
             Task { [weak self] in
                 await self?.metadataCoordinator.quiesce()
                 await self?.thumbnailServices.file.quiesce()
+                await self?.thumbnailServices.camera.quiesce()
+                defer { self?.thumbnailServices.camera.resumeAfterQuiesce() }
 
                 guard let self,
                       self.currentScanToken == operationToken,
@@ -2087,11 +2176,11 @@ package final class AppModel {
     func focus(_ group: PhotoGroup, modifiers: NSEvent.ModifierFlags = []) {
         userMovedFocusForCurrentSource = true
         if modifiers.contains(.shift), let lastFocusedID,
-            let firstIndex = groupIndexByID[lastFocusedID],
-            let lastIndex = groupIndexByID[group.id] {
+            let firstIndex = navigationPositionByID[lastFocusedID]?.flatIndex,
+            let lastIndex = navigationPositionByID[group.id]?.flatIndex {
             let lower = min(firstIndex, lastIndex)
             let upper = max(firstIndex, lastIndex)
-            focusedIDs.formUnion(groups[lower...upper].map(\.id))
+            focusedIDs.formUnion(displayGroups[lower...upper].map(\.id))
         } else if modifiers.contains(.command) {
             if focusedIDs.contains(group.id) { focusedIDs.remove(group.id) } else { focusedIDs.insert(group.id) }
         } else {
@@ -2119,9 +2208,10 @@ package final class AppModel {
     }
 
     func selectAll() {
-        selectedIDs = Set(groups.map(\.id))
-        deleteCandidateIDs.removeAll()
-        lastFocusedID = groups.first?.id
+        let visibleIDs = Set(displayGroups.map(\.id))
+        selectedIDs = visibleIDs
+        deleteCandidateIDs.subtract(visibleIDs)
+        lastFocusedID = displayGroups.first?.id
     }
 
     package func clearSelection() { selectedIDs.removeAll() }
@@ -2191,7 +2281,8 @@ package final class AppModel {
         }
     }
 
-    func presentLabelPicker() {
+    func presentLabelPicker(for group: PhotoGroup? = nil) {
+        contextLabelGroupID = group?.id
         guard isLibraryView else {
             errorMessage = "ラベルはライブラリ内の管理対象写真にだけ設定できます。"
             return
@@ -2433,11 +2524,7 @@ package final class AppModel {
             guard let catalog = targetCatalog,
                   let reference = group.cameraReference else { return updated }
             if let asset = reference.asset(for: .renderedImage) {
-                let sourceKey = CameraSourceLocation.catalogKey(
-                    cameraID: reference.cameraID,
-                    groupKey: reference.groupKey,
-                    variant: .renderedImage
-                )
+                let sourceKey = CameraSourceLocation.catalogKey(reference: reference, variant: .renderedImage)
                 updated.importedRenderedImage = catalog.isImported(sourceKey: sourceKey, variant: .renderedImage, legacySourceKey: nil)
                 if !updated.importedRenderedImage {
                     updated.possibleImportedRenderedImage = !catalog.matchCandidates(
@@ -2448,11 +2535,7 @@ package final class AppModel {
                 }
             }
             if let asset = reference.asset(for: .raw) {
-                let sourceKey = CameraSourceLocation.catalogKey(
-                    cameraID: reference.cameraID,
-                    groupKey: reference.groupKey,
-                    variant: .raw
-                )
+                let sourceKey = CameraSourceLocation.catalogKey(reference: reference, variant: .raw)
                 updated.importedRAW = catalog.isImported(sourceKey: sourceKey, variant: .raw, legacySourceKey: nil)
                 if !updated.importedRAW {
                     updated.possibleImportedRAW = !catalog.matchCandidates(
@@ -2499,13 +2582,11 @@ package final class AppModel {
         guard let catalog else { return updated }
         if let renderedImageURL = group.renderedImageURL {
             let sourceKey = SourceIdentity.key(url: renderedImageURL, variant: .renderedImage, sourceRoot: sourceRoot, volumeUUID: volumeUUID)
-            let legacyKey = SourceIdentity.legacyKey(url: renderedImageURL, variant: .renderedImage)
-            updated.importedRenderedImage = catalog.isImported(sourceKey: sourceKey, variant: .renderedImage, legacySourceKey: legacyKey)
+            updated.importedRenderedImage = catalog.isImported(sourceKey: sourceKey, variant: .renderedImage, legacySourceKey: nil)
         }
         if let rawURL = group.rawURL {
             let sourceKey = SourceIdentity.key(url: rawURL, variant: .raw, sourceRoot: sourceRoot, volumeUUID: volumeUUID)
-            let legacyKey = SourceIdentity.legacyKey(url: rawURL, variant: .raw)
-            updated.importedRAW = catalog.isImported(sourceKey: sourceKey, variant: .raw, legacySourceKey: legacyKey)
+            updated.importedRAW = catalog.isImported(sourceKey: sourceKey, variant: .raw, legacySourceKey: nil)
         }
         return updated
     }
@@ -2531,7 +2612,7 @@ package final class AppModel {
 
     private func updateImportState(for groupID: String) {
         guard let index = groupIndexByID[groupID] else { return }
-        groups[index] = withImportState(groups[index])
+        updateGroup(withImportState(groups[index]), at: index)
         rebuildGroupedPhotos()
     }
 

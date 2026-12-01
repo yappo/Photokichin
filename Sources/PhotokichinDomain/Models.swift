@@ -227,6 +227,8 @@ package enum AirDropMode: String, CaseIterable, Identifiable {
 }
 
 package struct PhotoMetadata: Codable, Hashable, Sendable {
+    /// Wall-clock date for the camera's shooting day and directory template.
+    package var captureLocalDate: Date? = nil
     package var captureDate: Date?
     package var cameraMake: String?
     package var cameraModel: String?
@@ -387,6 +389,14 @@ package struct PhotoGroup: Identifiable, Hashable, Sendable {
 
     package var isCameraBacked: Bool { cameraReference != nil }
 
+    package mutating func setFile(_ url: URL?, for variant: AssetVariant) {
+        switch variant {
+        case .renderedImage: renderedImageURL = url
+        case .raw: rawURL = url
+        case .movie: movieURL = url
+        }
+    }
+
     package func url(for variant: AssetVariant) -> URL? {
         switch variant {
         case .renderedImage: return renderedImageURL
@@ -413,7 +423,7 @@ package struct PhotoGroup: Identifiable, Hashable, Sendable {
     }
 
     package var dateKey: String {
-        guard let captureDate else { return "撮影日不明" }
+        guard let captureDate = metadata.captureLocalDate ?? captureDate else { return "撮影日不明" }
         return DateFormatters.day.string(from: captureDate)
     }
 

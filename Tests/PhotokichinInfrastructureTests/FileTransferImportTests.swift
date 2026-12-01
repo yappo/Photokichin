@@ -353,7 +353,7 @@ struct FileTransferImportTests {
         let management = fixture.source.appendingPathComponent("CANONMSC", isDirectory: true)
         try FileManager.default.createDirectory(at: management, withIntermediateDirectories: true)
         try Data("canon-management-file".utf8).write(to: management.appendingPathComponent("IMG_9999.JPG"))
-        let groups = InfrastructureTestSupport.scan(root: fixture.source)
+        let groups = try InfrastructureTestSupport.scan(root: fixture.source)
         #expect(groups.allSatisfy { !$0.id.contains("CANONMSC") })
     }
 

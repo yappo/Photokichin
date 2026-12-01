@@ -12,8 +12,8 @@ enum InfrastructureTestSupport {
         PhotoScanner(classifier: classifier, traversalPolicy: traversalPolicy)
     }
 
-    static func scan(root: URL) -> [PhotoGroup] {
-        scanner().scan(
+    static func scan(root: URL) throws -> [PhotoGroup] {
+        try scanner().scan(
             root: root,
             initialPresentationBatchSize: .max,
             initialPresentationGroupTarget: .max,
