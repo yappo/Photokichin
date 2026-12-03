@@ -13,9 +13,11 @@ final class FileTransferService: FileTransferring, Sendable {
         Bool
     ) throws -> Bool
 
+    private let mediaReader: any MediaReading
     private let copyFileOperation: CopyFileOperation?
 
-    init(copyFileOperation: CopyFileOperation? = nil) {
+    init(mediaReader: any MediaReading = ImageIOMediaReader(pipeline: MetadataEnrichmentPipeline()), copyFileOperation: CopyFileOperation? = nil) {
+        self.mediaReader = mediaReader
         self.copyFileOperation = copyFileOperation
     }
 
@@ -55,6 +57,29 @@ final class FileTransferService: FileTransferring, Sendable {
         let errorMessage: String?
     }
 
+    func restoreFile(from source: URL, issue: CatalogIssue, catalog: any CatalogRepository, cancellation: ImportCancellationToken) throws {
+        let destination = issue.lastKnownURL
+        guard !issue.expectedSHA256.isEmpty, catalog.issues().contains(where: { $0 == issue }) else {
+            throw AppError.copyConflict(destination)
+        }
+        try cancellation.check()
+        if !FileManager.default.fileExists(atPath: destination.path) {
+            let directory = destination.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let partial = directory.appendingPathComponent(".photokichin-partial-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: partial) }
+            _ = try copyFileAll(from: source, to: partial, cancellation: cancellation)
+            guard try sha256(partial, cancellation: cancellation) == issue.expectedSHA256 else {
+                throw AppError.copyConflict(source)
+            }
+            try restoreFileTimestamps(from: source, to: partial)
+            try cancellation.check()
+            try FileManager.default.moveItem(at: partial, to: destination)
+        }
+        try cancellation.check()
+        try catalog.relink(issueID: issue.id, to: destination)
+    }
+
     func importGroup(
         _ group: PhotoGroup,
         to libraryRoot: URL,
@@ -65,8 +90,11 @@ final class FileTransferService: FileTransferring, Sendable {
         volumeUUID: String? = nil
     ) throws -> ImportResult {
         try cancellation?.check()
-        let date = group.metadata.captureDate ?? group.captureDate ?? Date()
-        let camera = sanitizedFileComponent(group.metadata.cameraModel ?? "Camera")
+        guard !group.importableVariants.isEmpty else { throw AppError.noSelectedPhotos }
+        let needsMetadata = !group.isMetadataLoaded && (template.contains("{date}") || template.contains("{camera}"))
+        let metadata = needsMetadata ? group.primaryURL.flatMap { mediaReader.readMetadata(url: $0) } ?? group.metadata : group.metadata
+        let date = metadata.captureLocalDate ?? metadata.captureDate ?? group.captureDate ?? Date()
+        let camera = sanitizedFileComponent(metadata.cameraModel ?? "Camera")
         let folderName = makeFolderName(template: template, date: date, camera: camera)
         let destinationDirectory = libraryRoot.appendingPathComponent(folderName, isDirectory: true)
         try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
@@ -81,11 +109,17 @@ final class FileTransferService: FileTransferring, Sendable {
             let destinationURL = destinationDirectory.appendingPathComponent(sourceURL.lastPathComponent)
             do {
                 try cancellation?.check()
+                let key = sourceKey(for: group, variant: variant, sourceRoot: sourceRoot, volumeUUID: volumeUUID)
+                let previous = catalog.importedDestination(sourceKey: key, variant: variant, legacySourceKey: nil)
+                let expected = previous.flatMap { catalog.contentRecord(for: $0, variant: variant) }
+                let sourceHash = try sha256(sourceURL, cancellation: cancellation)
+                if let expected, !expected.sha256.isEmpty, expected.sha256 != sourceHash {
+                    throw AppError.copyConflict(sourceURL)
+                }
                 if FileManager.default.fileExists(atPath: destinationURL.path) {
                     if try fileSize(sourceURL) != fileSize(destinationURL) {
                         throw AppError.copyConflict(destinationURL)
                     }
-                    let sourceHash = try sha256(sourceURL, cancellation: cancellation)
                     let destinationHash = try sha256(destinationURL, cancellation: cancellation)
                     if sourceHash == destinationHash {
                         // The data is already identical. Refresh the destination's
@@ -112,7 +146,6 @@ final class FileTransferService: FileTransferring, Sendable {
                 defer { try? FileManager.default.removeItem(at: partialURL) }
                 // Hash the source before the system copy so the destination can
                 // be verified after COPYFILE_ALL has copied both data and metadata.
-                let sourceHash = try sha256(sourceURL, cancellation: cancellation)
                 _ = try copyFileAll(from: sourceURL, to: partialURL, cancellation: cancellation)
                 // Some removable filesystems do not expose a creation date that
                 // copyfile can restore on the destination filesystem. Set the two
@@ -398,6 +431,7 @@ final class FileTransferService: FileTransferring, Sendable {
 
         return TrashBatchResult(
             completedGroupIDs: completedGroupIDs,
+            movedPaths: movedPaths,
             movedFileCount: movedPaths.count,
             failedFileCount: max(0, totalFileCount - movedPaths.count),
             errorMessage: errorMessages.isEmpty ? nil : errorMessages.joined(separator: " / ")
@@ -493,7 +527,7 @@ final class FileTransferService: FileTransferring, Sendable {
         volumeUUID: String?
     ) -> CatalogImportRecord {
         let newKey = sourceKey(for: group, variant: variant, sourceRoot: sourceRoot, volumeUUID: volumeUUID)
-        let legacyKey = SourceIdentity.legacyKey(url: sourceURL, variant: variant)
+        let legacyKey = SourceIdentity.key(url: sourceURL, variant: variant, sourceRoot: nil, volumeUUID: nil)
         let components = SourceIdentity.components(url: sourceURL, sourceRoot: sourceRoot, volumeUUID: volumeUUID)
         return CatalogImportRecord(
             sourceKey: newKey,
@@ -523,7 +557,7 @@ final class FileTransferService: FileTransferring, Sendable {
         let bufferSize = 1024 * 1024
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { buffer.deallocate() }
-        while stream.hasBytesAvailable {
+        while true {
             try cancellation?.check()
             let count = stream.read(buffer, maxLength: bufferSize)
             if count < 0 { throw stream.streamError ?? AppError.transferFailed(url, NSError(domain: "Photokichin", code: 4)) }

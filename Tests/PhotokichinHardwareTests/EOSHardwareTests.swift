@@ -23,7 +23,7 @@ struct EOSHardwareTests {
             classifier: composition.mediaClassifier,
             traversalPolicy: composition.traversalPolicy
         )
-        let groups = scanner.scan(
+        let groups = try scanner.scan(
             root: card,
             initialPresentationBatchSize: .max,
             initialPresentationGroupTarget: .max,

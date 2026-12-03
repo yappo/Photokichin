@@ -42,9 +42,9 @@ package struct ContentView: View {
             }
             Button("キャンセル", role: .cancel) {}
         } message: {
-            Text(model.sourceCamera == nil
+            Text("対象: \(model.sourceCamera?.name ?? model.sourceVolume?.name ?? "カード")　\(model.deleteCandidatePhotoCount)組 / \(model.deleteCandidateGroups.reduce(0) { $0 + $1.importableVariants.count })ファイル\n" + (model.sourceCamera == nil
                 ? "削除候補にした画像とRAWをmacOSのゴミ箱へ移動します。実行前に確認してください。"
-                : "削除候補にしたカメラ内の画像とRAWをカメラから削除します。ゴミ箱には入らず、復元できない場合があります。実行前に確認してください。")
+                : "削除候補にしたカメラ内の画像とRAWをカメラから削除します。ゴミ箱には入らず、復元できない場合があります。実行前に確認してください。"))
         }
         .alert("Photokichin", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("閉じる", role: .cancel) { model.errorMessage = nil }
@@ -328,7 +328,7 @@ private struct BrowserDetail: View {
                     Label("AirDrop", systemImage: "airplayaudio")
                 }
                 .disabled(model.selectedPhotoCount == 0 || model.isBusy)
-                .help("選択した写真をAirDropで送信")
+                .help("選択した原本をAirDropで送信します。原本に含まれる撮影日時や位置情報も送信されます")
 
                 Picker(
                     selection: Binding<String>(
@@ -661,7 +661,6 @@ private struct PhotoListView: View {
     @Binding var rangeSelectionMode: Bool
     @Binding var dragStart: CGPoint?
     @Binding var dragEnd: CGPoint?
-    @State private var collapsedClusterIDs: Set<String> = []
     @State private var manuallyToggledClusterIDs: Set<String> = []
     @State private var didInitializeCollapsedClusters = false
     @State private var visibleRowIDs: Set<PhotoRowAnchorID> = []
@@ -790,13 +789,13 @@ private struct PhotoListView: View {
                     PhotoImportClusterHeader(
                         cluster: cluster,
                         model: model,
-                        collapsed: collapsedClusterIDs.contains(cluster.id),
+                        collapsed: model.collapsedClusterIDs.contains(cluster.id),
                         onToggleCollapsed: {
                             manuallyToggledClusterIDs.insert(cluster.id)
-                            if collapsedClusterIDs.contains(cluster.id) {
-                                collapsedClusterIDs.remove(cluster.id)
+                            if model.collapsedClusterIDs.contains(cluster.id) {
+                                model.collapsedClusterIDs.remove(cluster.id)
                             } else {
-                                collapsedClusterIDs.insert(cluster.id)
+                                model.collapsedClusterIDs.insert(cluster.id)
                             }
                         }
                     )
@@ -844,7 +843,7 @@ private struct PhotoListView: View {
                     id: .clusterHeader(cluster.id),
                     content: .clusterHeader(cluster)
                 ))
-                guard !collapsedClusterIDs.contains(cluster.id) else { continue }
+                guard !model.collapsedClusterIDs.contains(cluster.id) else { continue }
                 appendRows(for: cluster.photos, to: &items)
             }
         } else {
@@ -919,7 +918,7 @@ private struct PhotoListView: View {
             if model.isLibraryView {
                 Button("ラベルを設定…", systemImage: "tag") {
                     model.focus(group)
-                    model.presentLabelPicker()
+                    model.presentLabelPicker(for: group)
                 }
             }
         }
@@ -1092,10 +1091,10 @@ private struct PhotoListView: View {
                 .map(\.id)
         }
         if !didInitializeCollapsedClusters {
-            collapsedClusterIDs = Set(importedIDs)
+            model.collapsedClusterIDs = Set(importedIDs)
             didInitializeCollapsedClusters = true
         } else {
-            collapsedClusterIDs.formUnion(importedIDs.filter { !manuallyToggledClusterIDs.contains($0) })
+            model.collapsedClusterIDs.formUnion(importedIDs.filter { !manuallyToggledClusterIDs.contains($0) })
         }
     }
 
@@ -1538,7 +1537,8 @@ private struct PhotoGroupTile: View {
                 if selected || deleteCandidate {
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(deleteCandidate ? Color.red : Color.accentColor, lineWidth: 4)
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: deleteCandidate ? "trash.circle.fill" : "checkmark.circle.fill")
+                        .accessibilityLabel(deleteCandidate ? "削除候補" : "取り込み対象")
                         .font(.title2)
                         .foregroundStyle(.white, deleteCandidate ? Color.red : Color.accentColor)
                         .padding(7)
@@ -2320,6 +2320,7 @@ private struct CatalogIssueRow: View {
     private var issueDescription: String {
         switch issue.issueType {
         case "candidate": return "同じファイル内容の候補が見つかりました。確認して紐付けてください。"
+        case "unverified": return "読み取りに失敗したか、照合用のハッシュがありません。"
         case "conflict": return "記録された場所のファイル内容が変わっています。自動では置き換えません。"
         default: return "記録されたファイルが見つかりません。フォルダを指定して候補を探せます。"
         }
@@ -2414,7 +2415,7 @@ private struct ImportSheet: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(
                     destination == nil
-                        || model.selectedPhotoCount == 0
+                        || selectedFileCount == 0
                         || (isLibraryCopy && !model.canCopyToTargetLibrary)
                         || model.isBusy
                 )
@@ -2472,6 +2473,18 @@ private struct ImportSheet: View {
 private struct ViewerSheet: View {
     @Bindable var model: AppModel
     @State private var loader: ThumbnailLoader
+    @State private var actualPixels = false
+    @Environment(\.displayScale) private var displayScale
+
+    private var requestedPixels: Int {
+        guard actualPixels, let group = model.viewerGroup, !group.isCameraBacked else { return 3200 }
+        return max(3200, group.metadata.pixelWidth ?? 0, group.metadata.pixelHeight ?? 0)
+    }
+
+    private struct LoadRequest: Equatable {
+        let id: String?
+        let pixels: Int
+    }
 
     init(model: AppModel) {
         self.model = model
@@ -2487,6 +2500,11 @@ private struct ViewerSheet: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 16)
+                    if !group.isCameraBacked {
+                        Toggle("等倍", isOn: $actualPixels)
+                            .toggleStyle(.button)
+                            .help("画像の1ピクセルを画面の1ピクセルで表示します")
+                    }
                     Text(model.viewerPositionText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -2525,10 +2543,16 @@ private struct ViewerSheet: View {
                 ZStack {
                     Color.black
                     if let image = loader.image {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .padding(24)
+                        if actualPixels && !group.isCameraBacked, let representation = image.representations.first {
+                            ScrollView([.horizontal, .vertical]) {
+                                Image(nsImage: image)
+                                    .resizable()
+                                    .frame(width: CGFloat(representation.pixelsWide) / displayScale,
+                                           height: CGFloat(representation.pixelsHigh) / displayScale)
+                            }
+                        } else {
+                            Image(nsImage: image).resizable().scaledToFit().padding(24)
+                        }
                     } else if loader.isLoading {
                         ProgressView().tint(.white)
                     } else {
@@ -2546,24 +2570,24 @@ private struct ViewerSheet: View {
             }
         }
         .frame(minWidth: 800, minHeight: 600)
-        .task(id: model.viewerGroup?.id) {
+        .task(id: LoadRequest(id: model.viewerGroup?.id, pixels: requestedPixels)) {
             guard let group = model.viewerGroup else { return }
             model.prioritizeMetadata(for: group.id, priority: .viewerCurrent)
             for neighbor in model.viewerNeighborGroups {
                 model.prioritizeMetadata(for: neighbor.id, priority: .viewerNeighbor)
             }
-            loader.load(for: group, maxPixel: 3200, priority: .viewerCurrent)
+            loader.load(for: group, maxPixel: requestedPixels, priority: .viewerCurrent)
             if model.isCameraSource {
                 model.thumbnailServices.file.clearViewerPrefetch()
                 model.thumbnailServices.camera.updateViewerPrefetch(
                     groups: model.viewerNeighborGroups,
-                    maxPixel: 2400
+                    maxPixel: 3200
                 )
             } else {
                 model.thumbnailServices.camera.clearViewerPrefetch()
                 model.thumbnailServices.file.updateViewerPrefetch(
                     groups: model.viewerNeighborGroups,
-                    maxPixel: 2400
+                    maxPixel: 3200
                 )
             }
         }
@@ -2681,6 +2705,7 @@ private struct ViewerMetadataBar: View {
         window.minSize = NSSize(width: 800, height: 600)
         window.delegate = self
         self.window = window
+        model.viewerWindow = window
 
         if let savedFrame, savedFrame.width >= 800, savedFrame.height >= 600 {
             window.setFrame(savedFrame, display: true)

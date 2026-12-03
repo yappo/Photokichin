@@ -22,12 +22,14 @@ package final class ImportCancellationToken: Sendable {
 
 package struct TrashBatchResult: Sendable {
     package let completedGroupIDs: Set<String>
+    package let movedPaths: Set<String>
     package let movedFileCount: Int
     package let failedFileCount: Int
     package let errorMessage: String?
 
-    package init(completedGroupIDs: Set<String>, movedFileCount: Int, failedFileCount: Int, errorMessage: String?) {
+    package init(completedGroupIDs: Set<String>, movedPaths: Set<String> = [], movedFileCount: Int, failedFileCount: Int, errorMessage: String?) {
         self.completedGroupIDs = completedGroupIDs
+        self.movedPaths = movedPaths
         self.movedFileCount = movedFileCount
         self.failedFileCount = failedFileCount
         self.errorMessage = errorMessage
@@ -81,7 +83,7 @@ package protocol PhotoScanning: Sendable {
         initialPresentationBatchSize: Int,
         initialPresentationGroupTarget: Int,
         progress: (@Sendable ([PhotoGroup], Int) -> Void)?
-    ) -> [PhotoGroup]
+    ) throws -> [PhotoGroup]
 }
 
 package protocol MediaReading: Sendable {
@@ -90,6 +92,7 @@ package protocol MediaReading: Sendable {
 }
 
 package protocol FileTransferring: Sendable {
+    func restoreFile(from source: URL, issue: CatalogIssue, catalog: any CatalogRepository, cancellation: ImportCancellationToken) throws
     func importGroup(
         _ group: PhotoGroup,
         to libraryRoot: URL,
@@ -183,6 +186,12 @@ package enum CameraSourceLocation {
             .joined()
         return URL(fileURLWithPath: "/__photokichin_camera__")
             .appendingPathComponent(safeID, isDirectory: true)
+    }
+
+    package static func catalogKey(reference: CameraPhotoReference, variant: AssetVariant) -> String {
+        let base = catalogKey(cameraID: reference.cameraID, groupKey: reference.groupKey, variant: variant)
+        guard let asset = reference.asset(for: variant) else { return base }
+        return SourceIdentity.filenameKey(base: base, filename: asset.filename, variant: variant)
     }
 
     package static func catalogKey(cameraID: String, groupKey: String, variant: AssetVariant) -> String {

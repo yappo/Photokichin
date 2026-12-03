@@ -130,6 +130,11 @@ private struct TestScanner: PhotoScanning {
 }
 
 private struct TestTransfer: FileTransferring {
+    func restoreFile(from source: URL, issue: CatalogIssue, catalog: any CatalogRepository, cancellation: ImportCancellationToken) throws {
+        try cancellation.check()
+        try catalog.relink(issueID: issue.id, to: issue.lastKnownURL)
+    }
+
     func importGroup(_ group: PhotoGroup, to libraryRoot: URL, template: String, catalog: any CatalogRepository, cancellation: ImportCancellationToken?, sourceRoot: URL?, volumeUUID: String?) throws -> ImportResult {
         try cancellation?.check()
         let destination = libraryRoot.appendingPathComponent("Test Import", isDirectory: true)
@@ -449,5 +454,61 @@ struct AppModelWorkflowTests {
         }
         for case let url as URL in enumerator where url.lastPathComponent == name { return url }
         throw NSError(domain: "PhotokichinTests", code: 2)
+    }
+}
+
+extension AppModelWorkflowTests {
+    @Test func rangeSelectionOnlyIncludesVisiblePhotos() throws {
+        let environment = AppModelTestEnvironment()
+        defer { environment.cleanUp() }
+        let model = environment.model
+        let root = URL(fileURLWithPath: "/tmp/photokichin-selection")
+        let photos = [true, false, true].enumerated().map { index, imported in
+            makeWorkflowGroup(root: root, id: String(index), basename: String(index), imported: imported, captureDate: .now)
+        }
+        model.sourceVolume = MountedVolume(id: root.path, url: root, name: "card", isRemovable: true, isEjectable: true, volumeUUID: nil)
+        model.replaceGroups(photos)
+        model.importFilter = .imported
+        model.focus(photos[0])
+        model.focus(photos[2], modifiers: .shift)
+        model.toggleFocusedDeleteCandidate()
+        #expect(model.deleteCandidateIDs == ["0", "2"])
+        model.selectAll()
+        #expect(model.selectedIDs == ["0", "2"])
+        #expect(model.deleteCandidateIDs.isEmpty)
+    }
+
+    @Test func clearedDestinationSurvivesRestart() throws {
+        let environment = AppModelTestEnvironment()
+        defer { environment.cleanUp() }
+        let root = try makeTemporaryDirectory(prefix: "target-restart")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = environment.model
+        model.setTargetLibrary(root)
+        model.clearTargetLibrary()
+        let restored = AppModel(dependencies: AppDependencies(volumeMonitor: TestVolumeMonitor(), cameraMonitor: TestCameraMonitor(), useCases: model.useCases), userDefaults: model.userDefaults)
+        #expect(restored.libraryURL == nil)
+        #expect(restored.libraryURLs.count == 1)
+    }
+
+    @Test func labelMenuTargetsTheClickedPhoto() {
+        let environment = AppModelTestEnvironment()
+        defer { environment.cleanUp() }
+        let model = environment.model
+        let root = URL(fileURLWithPath: "/tmp/photokichin-labels")
+        model.libraryURLs = [root]
+        model.sourceURL = root
+        let photos = ["A", "B"].map { name in
+            var photo = makeWorkflowGroup(root: root, id: name, basename: name, imported: true, captureDate: .now)
+            photo.photoID = name
+            photo.libraryAssetStatus = .registered
+            return photo
+        }
+        model.replaceGroups(photos)
+        model.selectedIDs = ["A"]
+        model.presentLabelPicker(for: photos[1])
+        #expect(model.labelTargetGroups.map(\.id) == ["B"])
+        model.presentLabelPicker()
+        #expect(model.labelTargetGroups.map(\.id) == ["A"])
     }
 }

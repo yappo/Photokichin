@@ -15,6 +15,11 @@ final class ThumbnailCache {
     private let memory = NSCache<NSString, NSImage>()
     private var cachedPixelSizes: [String: Set<Int>] = [:]
 
+    func removeAll() {
+        memory.removeAllObjects()
+        cachedPixelSizes.removeAll()
+    }
+
     func image(for url: URL, maxPixel: Int) -> NSImage? {
         memory.object(forKey: cacheKey(url: url, maxPixel: maxPixel) as NSString)
     }
@@ -244,6 +249,7 @@ final class ThumbnailLoadingCoordinator {
     }
 
     func beginSource(rootURL: URL) {
+        cache.removeAll()
         activeSourceRootPath = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
         quiescing = false
         queueNeedsSort = true

@@ -284,7 +284,7 @@ struct SupportArchitectureTests {
         try Data("raw".utf8).write(to: rawURL)
         try Data("other".utf8).write(to: otherDirectory.appendingPathComponent("IMG_0001.FIMG"))
 
-        let scannerGroups = PhotoScanner(classifier: fake, traversalPolicy: FilesystemTraversalPolicy()).scan(
+        let scannerGroups = try PhotoScanner(classifier: fake, traversalPolicy: FilesystemTraversalPolicy()).scan(
             root: root,
             initialPresentationBatchSize: .max,
             initialPresentationGroupTarget: .max,
@@ -322,10 +322,10 @@ struct SupportArchitectureTests {
             try Data("test".utf8).write(to: management.appendingPathComponent("ONLY.FIMG"))
         }
 
-        let genericOnly = PhotoScanner(classifier: fake, traversalPolicy: FilesystemTraversalPolicy()).scan(root: root, initialPresentationBatchSize: .max, initialPresentationGroupTarget: .max, progress: nil)
+        let genericOnly = try PhotoScanner(classifier: fake, traversalPolicy: FilesystemTraversalPolicy()).scan(root: root, initialPresentationBatchSize: .max, initialPresentationGroupTarget: .max, progress: nil)
         #expect(genericOnly.count == 3)
         let canonPolicy = FilesystemTraversalPolicy(rules: CanonCameraSupport.definition().filesystemTraversalRules)
-        let canonSupported = PhotoScanner(classifier: fake, traversalPolicy: canonPolicy).scan(root: root, initialPresentationBatchSize: .max, initialPresentationGroupTarget: .max, progress: nil)
+        let canonSupported = try PhotoScanner(classifier: fake, traversalPolicy: canonPolicy).scan(root: root, initialPresentationBatchSize: .max, initialPresentationGroupTarget: .max, progress: nil)
         #expect(canonSupported.isEmpty)
     }
 

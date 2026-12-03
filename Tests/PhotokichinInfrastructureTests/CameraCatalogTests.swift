@@ -6,6 +6,34 @@ import Testing
 
 @Suite("Camera catalog")
 struct CameraCatalogTests {
+    @Test func duplicateFormatsKeepDistinctHistoryAcrossCatalogUpdates() throws {
+        func entry(_ filename: String, _ variant: AssetVariant) -> CameraCatalogEntry {
+            CameraCatalogEntry(asset: CameraCatalogAsset(identifier: filename, filename: filename, remotePath: "DCIM/" + filename,
+                variant: variant, fileSize: 10, captureDate: nil, width: 0, height: 0), pairedRaw: nil)
+        }
+        let jpg = entry("IMG.JPG", .renderedImage), hif = entry("IMG.HIF", .renderedImage), raw = entry("IMG.CR3", .raw)
+        func groups(_ entries: [CameraCatalogEntry], previous: [PhotoGroup] = []) -> [PhotoGroup] {
+            CameraCatalogBuilder.groups(cameraID: "camera", cameraName: "Camera", entries: entries,
+                previousGroups: previous, classifier: InfrastructureTestSupport.classifier)
+        }
+        func identities(_ photos: [PhotoGroup]) -> [String: String] {
+            var values: [String: String] = [:]
+            for group in photos {
+                guard let reference = group.cameraReference else { continue }
+                for asset in reference.assets {
+                    values[asset.filename] = CameraSourceLocation.catalogKey(reference: reference, variant: asset.variant)
+                }
+            }
+            return values
+        }
+        let first = groups([hif, raw, jpg])
+        let keys = identities(first)
+        #expect(first.count == 2 && Set(keys.values).count == 3)
+        #expect(keys == identities(groups([jpg, raw, hif])))
+        let remaining = identities(groups([hif], previous: first))
+        #expect(remaining.count == 1 && remaining["IMG.HIF"] == keys["IMG.HIF"])
+    }
+
     @Test("Camera builder pairs JPG and CR3 and handles single-variant assets")
     func builderPairsVariants() throws {
         let groups = CameraCatalogBuilder.groups(cameraID: "camera-pair", cameraName: "Test Camera", entries: makeEntries(), previousGroups: [], classifier: InfrastructureTestSupport.classifier)

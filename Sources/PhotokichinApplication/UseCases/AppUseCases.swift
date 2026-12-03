@@ -13,8 +13,8 @@ package struct BrowsePhotosUseCase: Sendable {
         initialPresentationBatchSize: Int,
         initialPresentationGroupTarget: Int,
         progress: (@Sendable ([PhotoGroup], Int) -> Void)?
-    ) -> [PhotoGroup] {
-        scanner.scan(
+    ) throws -> [PhotoGroup] {
+        try scanner.scan(
             root: root,
             initialPresentationBatchSize: initialPresentationBatchSize,
             initialPresentationGroupTarget: initialPresentationGroupTarget,
@@ -52,6 +52,10 @@ package struct ImportPhotosUseCase: Sendable {
 
     package init(transfer: any FileTransferring) {
         self.transfer = transfer
+    }
+
+    package func restoreFile(from source: URL, issue: CatalogIssue, catalog: any CatalogRepository, cancellation: ImportCancellationToken) throws {
+        try transfer.restoreFile(from: source, issue: issue, catalog: catalog, cancellation: cancellation)
     }
 
     package func execute(

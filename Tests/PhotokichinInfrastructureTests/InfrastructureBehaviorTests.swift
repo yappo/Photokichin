@@ -44,7 +44,7 @@ struct InfrastructureBehaviorTests {
         try Data("library-jpeg".utf8).write(to: renderedImageURL)
         try Data("library-raw".utf8).write(to: rawURL)
 
-        let groups = InfrastructureTestSupport.scan(root: libraryRoot)
+        let groups = try InfrastructureTestSupport.scan(root: libraryRoot)
         guard let group = groups.first else {
             throw NSError(domain: "PhotokichinTests", code: 20, userInfo: [NSLocalizedDescriptionKey: "temporary library photo was not scanned"])
         }
