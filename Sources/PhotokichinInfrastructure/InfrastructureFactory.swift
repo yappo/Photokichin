@@ -34,6 +34,7 @@ package enum InfrastructureFactory {
             deletePhotos: DeletePhotosUseCase(transfer: transfer),
             sharePhotos: SharePhotosUseCase(transfer: transfer),
             mediaReader: mediaReader,
+            sceneAnalyzer: VisionSceneAnalyzer(reader: mediaReader, cacheURL: URL.cachesDirectory.appending(path: "Photokichin/scene-features.sqlite")),
             ejectVolume: EjectVolumeUseCase(ejector: VolumeEjectorService())
         )
         return AppDependencies(

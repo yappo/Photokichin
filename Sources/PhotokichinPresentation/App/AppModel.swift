@@ -66,6 +66,7 @@ package final class AppModel {
     }
 
     struct CancelledSourceProcessing {
+        let sceneTask: Task<Void, Never>?
         let scanTask: Task<Void, Never>?
         let directoryScanTask: Task<[PhotoGroup], Error>?
         let scanStateTask: Task<Void, Never>?
@@ -75,6 +76,7 @@ package final class AppModel {
         let catalogVerificationWorkerTask: Task<String?, Never>?
 
         func waitForIOToStop() async {
+            await sceneTask?.value
             _ = await directoryScanTask?.result
             _ = await scanStateWorkerTask?.value
             _ = await catalogInspectionWorkerTask?.value
@@ -111,6 +113,12 @@ package final class AppModel {
             if focusedIDs.isEmpty { focusFirstVisiblePhoto() }
         }
     }
+    var sceneAnalysis: SceneAnalysis?
+    var sceneProgress: Int?
+    var expandedScenes: Set<String> = []
+    @ObservationIgnored var firstVisiblePhotoID: String?
+    @ObservationIgnored var sceneAnalysisTask: Task<Void, Never>?
+    @ObservationIgnored var sceneAnalysisToken = UUID()
     var contextLabelGroupID: String?
     weak var viewerWindow: NSWindow?
     var navigationPositionByID: [String: NavigationPosition] = [:]
@@ -230,6 +238,7 @@ package final class AppModel {
     }
 
     isolated deinit {
+        sceneAnalysisTask?.cancel()
         scanTask?.cancel()
         directoryScanTask?.cancel()
         scanStateTask?.cancel()
@@ -930,6 +939,7 @@ package final class AppModel {
     @discardableResult
     private func invalidateSourceProcessing() -> CancelledSourceProcessing {
         let cancelled = CancelledSourceProcessing(
+            sceneTask: cancelSceneGrouping(),
             scanTask: scanTask,
             directoryScanTask: directoryScanTask,
             scanStateTask: scanStateTask,
@@ -939,6 +949,7 @@ package final class AppModel {
             catalogVerificationWorkerTask: catalogVerificationWorkerTask
         )
         currentScanToken = UUID()
+        firstVisiblePhotoID = nil
         importStateRefreshToken = UUID()
         isImportStateRefreshing = false
         scanTask?.cancel()
@@ -2129,7 +2140,9 @@ package final class AppModel {
         let operationToken = currentScanToken
         isBusy = true
         progressText = "カードへのIOを停止しています…"
+        let sceneTask = cancelSceneGrouping()
         Task { [weak self] in
+            await sceneTask?.value
             // Detached reads must return so their file descriptors are
             // closed before Disk Arbitration is called.
             await self?.metadataCoordinator.quiesce()
@@ -2618,7 +2631,8 @@ package final class AppModel {
 
     private func focusNextPendingImport() {
         guard !isLibraryView else { return }
-        guard let next = groups.first(where: { group in
+        let candidates = sceneAnalysis == nil ? groups : displayGroups
+        guard let next = candidates.first(where: { group in
             switch group.cardImportState {
             case .notImported, .possible, .partial: return true
             case .imported, .notApplicable: return false

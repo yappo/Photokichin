@@ -186,6 +186,7 @@ package struct AppUseCases: Sendable {
     package let deletePhotos: DeletePhotosUseCase
     package let sharePhotos: SharePhotosUseCase
     package let mediaReader: any MediaReading
+    package let sceneAnalyzer: any SceneAnalyzing
     package let ejectVolume: EjectVolumeUseCase
 
     package init(
@@ -196,6 +197,7 @@ package struct AppUseCases: Sendable {
         deletePhotos: DeletePhotosUseCase,
         sharePhotos: SharePhotosUseCase,
         mediaReader: any MediaReading,
+        sceneAnalyzer: any SceneAnalyzing,
         ejectVolume: EjectVolumeUseCase
     ) {
         self.browsePhotos = browsePhotos
@@ -205,6 +207,7 @@ package struct AppUseCases: Sendable {
         self.deletePhotos = deletePhotos
         self.sharePhotos = sharePhotos
         self.mediaReader = mediaReader
+        self.sceneAnalyzer = sceneAnalyzer
         self.ejectVolume = ejectVolume
     }
 }

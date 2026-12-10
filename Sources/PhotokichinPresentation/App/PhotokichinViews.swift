@@ -417,6 +417,7 @@ private struct PhotoGrid: View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 SelectionSummaryBar(model: model)
+                if model.sourceURL != nil && !model.isCameraSource { sceneControls }
                 Divider()
                 photoContent
             }
@@ -459,6 +460,32 @@ private struct PhotoGrid: View {
             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
             .padding(14)
         }
+    }
+
+    private var sceneControls: some View {
+        HStack {
+            Button(action: model.toggleSceneGrouping) {
+                if model.sceneProgress != nil {
+                    Label("解析を中止", systemImage: "stop.circle")
+                } else if model.sceneAnalysis != nil {
+                    Label("通常の一覧に戻す", systemImage: "rectangle.grid.2x2")
+                } else {
+                    Label("似たカットをまとめる", systemImage: "rectangle.stack")
+                }
+            }
+            .disabled(!model.canStartSceneAnalysis && model.sceneProgress == nil && model.sceneAnalysis == nil)
+            if let count = model.sceneProgress {
+                ProgressView().controlSize(.small)
+                Text("似たカットを解析中（\(count) / \(model.groups.count)枚）")
+            } else if let analysis = model.sceneAnalysis {
+                Text(analysis.sceneByPhoto.isEmpty ? "似たカットは見つかりませんでした" : "似たカットをまとめて表示中")
+                if analysis.unavailableCount > 0 { Text("解析対象外 \(analysis.unavailableCount)枚") }
+            }
+            Spacer()
+        }
+        .font(.callout)
+        .padding(.horizontal)
+        .padding(.vertical, 4)
     }
 
     @ViewBuilder
@@ -636,12 +663,14 @@ private nonisolated struct PhotoRowAnchorID: Hashable, Sendable {
 }
 
 private enum PhotoListItemID: Hashable {
+    case sceneHeader(String)
     case clusterHeader(String)
     case photoRow(PhotoRowAnchorID)
 }
 
 private struct PhotoListItem: Identifiable {
     enum Content {
+        case sceneHeader(id: String, first: PhotoGroup, count: Int)
         case clusterHeader(PhotoImportCluster)
         case photoRow(id: PhotoRowAnchorID, photos: [PhotoGroup])
     }
@@ -785,6 +814,20 @@ private struct PhotoListView: View {
         Section {
             ForEach(items) { item in
                 switch item.content {
+                case .sceneHeader(let sceneID, let first, let count):
+                    Button {
+                        model.toggleScene(sceneID, representative: first)
+                    } label: {
+                        HStack {
+                            Image(systemName: model.expandedScenes.contains(sceneID) ? "chevron.down" : "chevron.right")
+                            Text("似たカット \(count)枚")
+                            Text(first.basename).foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(model.expandedScenes.contains(sceneID) ? "展開中" : "折りたたみ中")
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 4)
                 case .clusterHeader(let cluster):
                     PhotoImportClusterHeader(
                         cluster: cluster,
@@ -834,8 +877,17 @@ private struct PhotoListView: View {
     }
 
     private func listItems(for day: String, photos: [PhotoGroup]) -> [PhotoListItem] {
-        let clusters = importClusters(for: day, photos: photos)
         var items: [PhotoListItem] = []
+        if let sections = model.sceneSections(for: photos) {
+            for section in sections {
+                if let sceneID = section.sceneID, section.photos.count > 1, let first = section.photos.first {
+                    items.append(PhotoListItem(id: .sceneHeader(first.id), content: .sceneHeader(id: sceneID, first: first, count: section.photos.count)))
+                }
+                appendRows(for: section.visiblePhotos(expanded: model.expandedScenes), to: &items)
+            }
+            return items
+        }
+        let clusters = importClusters(for: day, photos: photos)
 
         if showImportClusters && clusters.count > 1 {
             for cluster in clusters {
@@ -995,6 +1047,7 @@ private struct PhotoListView: View {
               let lastVisible = visibleIndexes.max() else {
             return
         }
+        model.firstVisiblePhotoID = rows[firstVisible].photos.first?.id
         let viewportRowCount = max(1, lastVisible - firstVisible + 1)
         let lowerBound = max(0, firstVisible - viewportRowCount)
         let upperBound = min(rowIDs.count - 1, lastVisible + viewportRowCount)
@@ -1119,21 +1172,11 @@ private struct PhotoListView: View {
     }
 
     private func scrollRowID(for groupID: String) -> PhotoRowAnchorID? {
-        let columnCount = max(1, model.gridColumnCount)
-        for (day, photos) in groups {
-            let clusters = importClusters(for: day, photos: photos)
-            let visibleSections: [[PhotoGroup]] = showImportClusters && clusters.count > 1
-                ? clusters.map(\.photos)
-                : [photos]
-
-            for sectionPhotos in visibleSections {
-                guard let photoIndex = sectionPhotos.firstIndex(where: { $0.id == groupID }) else { continue }
-                let rowStart = (photoIndex / columnCount) * columnCount
-                guard sectionPhotos.indices.contains(rowStart) else { return nil }
-                return PhotoRowAnchorID(listIdentity: listIdentity, firstPhotoID: sectionPhotos[rowStart].id)
-            }
-        }
-        return nil
+        guard let position = model.navigationPositionByID[groupID] else { return nil }
+        let columns = max(1, model.gridColumnCount)
+        let rowStart = position.indexInSection / columns * columns
+        let first = model.navigationSections[position.section][rowStart]
+        return PhotoRowAnchorID(listIdentity: listIdentity, firstPhotoID: first.id)
     }
 
     private func dateSectionID(_ day: String) -> String {

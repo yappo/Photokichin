@@ -192,6 +192,9 @@ extension AppModel {
 
     func rebuildNavigation() {
         navigationSections = filteredGroupedPhotos.flatMap { day, photos -> [[PhotoGroup]] in
+            if let sections = sceneSections(for: photos) {
+                return sections.map { $0.visiblePhotos(expanded: expandedScenes) }
+            }
             let clusters = PhotoImportCluster.preservingOrder(dateKey: day, photos: photos)
             guard clusters.count > 1 else { return [photos] }
             return clusters.filter { !collapsedClusterIDs.contains($0.id) }.map(\.photos)
