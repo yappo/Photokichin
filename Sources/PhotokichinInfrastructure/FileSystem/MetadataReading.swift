@@ -261,7 +261,7 @@ struct ImageIOMediaReader: MediaReading, MetadataDictionaryReading {
         return pipeline.apply(extracted.metadata, context: extracted.context)
     }
 
-    private func imageSource(for url: URL) -> CGImageSource? {
+    func imageSource(for url: URL) -> CGImageSource? {
         // Keep the removable-volume safety behavior: ImageIO must own a
         // complete in-memory snapshot so it cannot lazily touch an SD card
         // after the read operation has finished.

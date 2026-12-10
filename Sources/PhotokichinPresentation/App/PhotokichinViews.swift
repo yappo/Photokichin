@@ -19,10 +19,14 @@ package struct ContentView: View {
     }
 
     package var body: some View {
+        @Bindable var review = model.review
         NavigationSplitView {
             Sidebar(model: model)
         } detail: {
             BrowserDetail(model: model, showingImportSheet: $showingImportSheet, showingDeleteConfirmation: $showingDeleteConfirmation, showingCatalogManagement: $showingCatalogManagement)
+        }
+        .sheet(item: $review.tool, onDismiss: { model.review.close() }) { tool in
+            PhotoReviewSheet(model: model, tool: tool)
         }
         .sheet(isPresented: $showingImportSheet) {
             ImportSheet(model: model)
@@ -417,7 +421,11 @@ private struct PhotoGrid: View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 SelectionSummaryBar(model: model)
-                if model.sourceURL != nil && !model.isCameraSource { sceneControls }
+                if model.sourceURL != nil {
+                    if model.isCameraSource {
+                        Text("等倍比較と写真検索はライブラリへの取り込み後に利用できます。").font(.caption)
+                    } else { sceneControls }
+                }
                 Divider()
                 photoContent
             }
@@ -474,6 +482,20 @@ private struct PhotoGrid: View {
                 }
             }
             .disabled(!model.canStartSceneAnalysis && model.sceneProgress == nil && model.sceneAnalysis == nil)
+            Menu("選別ツール") {
+                Button("選んだ写真を等倍比較…") {
+                    let pool = model.focusedIDs.count >= 2 ? model.focusedIDs : model.selectedIDs
+                    model.openFocusComparison(model.groups.filter { pool.contains($0.id) })
+                }.disabled(max(model.focusedIDs.count, model.selectedIDs.count) < 2)
+                Button("ラベルから似た写真を探す…") { model.openLabelReview() }
+                    .disabled(model.catalogRootURL == nil)
+                Button("写真を日本語で検索…") {
+                    model.review.close()
+                    model.review.tool = .search
+                }
+            }
+            .fixedSize()
+            .disabled(model.isBusy || model.isScanning || model.groups.isEmpty)
             if let count = model.sceneProgress {
                 ProgressView().controlSize(.small)
                 Text("似たカットを解析中（\(count) / \(model.groups.count)枚）")
@@ -670,7 +692,7 @@ private enum PhotoListItemID: Hashable {
 
 private struct PhotoListItem: Identifiable {
     enum Content {
-        case sceneHeader(id: String, first: PhotoGroup, count: Int)
+        case sceneHeader(id: String, photos: [PhotoGroup])
         case clusterHeader(PhotoImportCluster)
         case photoRow(id: PhotoRowAnchorID, photos: [PhotoGroup])
     }
@@ -814,20 +836,26 @@ private struct PhotoListView: View {
         Section {
             ForEach(items) { item in
                 switch item.content {
-                case .sceneHeader(let sceneID, let first, let count):
-                    Button {
-                        model.toggleScene(sceneID, representative: first)
-                    } label: {
+                case .sceneHeader(let sceneID, let photos):
+                    if let first = photos.first {
                         HStack {
-                            Image(systemName: model.expandedScenes.contains(sceneID) ? "chevron.down" : "chevron.right")
-                            Text("似たカット \(count)枚")
-                            Text(first.basename).foregroundStyle(.secondary)
+                            Button {
+                                model.toggleScene(sceneID, representative: first)
+                            } label: {
+                                HStack {
+                                    Image(systemName: model.expandedScenes.contains(sceneID) ? "chevron.down" : "chevron.right")
+                                    Text("似たカット \(photos.count)枚")
+                                    Text(first.basename).foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityValue(model.expandedScenes.contains(sceneID) ? "展開中" : "折りたたみ中")
+                            Button("等倍比較…") { model.openFocusComparison(photos) }
+                                .disabled(model.isBusy || model.isScanning)
                         }
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 4)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(model.expandedScenes.contains(sceneID) ? "展開中" : "折りたたみ中")
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 4)
                 case .clusterHeader(let cluster):
                     PhotoImportClusterHeader(
                         cluster: cluster,
@@ -881,7 +909,7 @@ private struct PhotoListView: View {
         if let sections = model.sceneSections(for: photos) {
             for section in sections {
                 if let sceneID = section.sceneID, section.photos.count > 1, let first = section.photos.first {
-                    items.append(PhotoListItem(id: .sceneHeader(first.id), content: .sceneHeader(id: sceneID, first: first, count: section.photos.count)))
+                    items.append(PhotoListItem(id: .sceneHeader(first.id), content: .sceneHeader(id: sceneID, photos: section.photos)))
                 }
                 appendRows(for: section.visiblePhotos(expanded: model.expandedScenes), to: &items)
             }

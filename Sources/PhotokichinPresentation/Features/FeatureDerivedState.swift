@@ -88,7 +88,7 @@ extension AppModel {
     /// active so standard text editing commands such as Command-A remain with
     /// the sheet's first responder instead of operating the photo list.
     package var blocksPhotoListCommandShortcuts: Bool {
-        isLabelPickerPresented || isLabelManagementPresented
+        isLabelPickerPresented || isLabelManagementPresented || review.tool != nil
     }
 
     var labelTargetGroups: [PhotoGroup] {

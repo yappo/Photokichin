@@ -76,7 +76,7 @@ struct VisionSceneAnalyzer: SceneAnalyzing {
         return nil
     }
 
-    private func feature(for photo: PhotoGroup, cache: SceneFeatureCache?) async throws -> FeaturePrintObservation? {
+    func feature(for photo: PhotoGroup, cache: SceneFeatureCache?) async throws -> FeaturePrintObservation? {
         for url in [photo.renderedImageURL, photo.rawURL].compactMap({ $0 }) {
             try Task.checkCancellation()
             guard let preview = reader.thumbnailData(url: url, maxPixel: 512) else { continue }

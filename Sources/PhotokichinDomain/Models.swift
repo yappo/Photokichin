@@ -540,9 +540,11 @@ package struct ImportResult: Identifiable, Sendable {
     package let message: String
     package let copiedCount: Int
     package let skippedCount: Int
+    package let labelError: String?
     package let failedCount: Int
 
-    package init(groupID: String, message: String, copiedCount: Int, skippedCount: Int, failedCount: Int) {
+    package init(groupID: String, message: String, copiedCount: Int, skippedCount: Int, failedCount: Int, labelError: String? = nil) {
+        self.labelError = labelError
         self.groupID = groupID
         self.message = message
         self.copiedCount = copiedCount

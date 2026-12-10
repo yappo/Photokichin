@@ -26,6 +26,7 @@ package enum InfrastructureFactory {
             cameraSupportResolver: composition.cameraSupportResolver,
             metadataReader: mediaReader
         )
+        let sceneAnalyzer = VisionSceneAnalyzer(reader: mediaReader, cacheURL: URL.cachesDirectory.appending(path: "Photokichin/scene-features.sqlite"))
         let useCases = AppUseCases(
             browsePhotos: BrowsePhotosUseCase(scanner: scanner),
             openCatalog: OpenCatalogUseCase(factory: catalogFactory),
@@ -34,7 +35,8 @@ package enum InfrastructureFactory {
             deletePhotos: DeletePhotosUseCase(transfer: transfer),
             sharePhotos: SharePhotosUseCase(transfer: transfer),
             mediaReader: mediaReader,
-            sceneAnalyzer: VisionSceneAnalyzer(reader: mediaReader, cacheURL: URL.cachesDirectory.appending(path: "Photokichin/scene-features.sqlite")),
+            photoReviewer: LocalPhotoReviewer(reader: mediaReader, sceneAnalyzer: sceneAnalyzer),
+            sceneAnalyzer: sceneAnalyzer,
             ejectVolume: EjectVolumeUseCase(ejector: VolumeEjectorService())
         )
         return AppDependencies(

@@ -66,6 +66,7 @@ package final class AppModel {
     }
 
     struct CancelledSourceProcessing {
+        let reviewTask: Task<Void, Never>?
         let sceneTask: Task<Void, Never>?
         let scanTask: Task<Void, Never>?
         let directoryScanTask: Task<[PhotoGroup], Error>?
@@ -76,6 +77,7 @@ package final class AppModel {
         let catalogVerificationWorkerTask: Task<String?, Never>?
 
         func waitForIOToStop() async {
+            await reviewTask?.value
             await sceneTask?.value
             _ = await directoryScanTask?.result
             _ = await scanStateWorkerTask?.value
@@ -113,6 +115,8 @@ package final class AppModel {
             if focusedIDs.isEmpty { focusFirstVisiblePhoto() }
         }
     }
+    let review = PhotoReviewModel()
+    var pendingImportLabels: [URL: [String: Set<String>]] = [:]
     var sceneAnalysis: SceneAnalysis?
     var sceneProgress: Int?
     var expandedScenes: Set<String> = []
@@ -238,6 +242,7 @@ package final class AppModel {
     }
 
     isolated deinit {
+        review.cancel()
         sceneAnalysisTask?.cancel()
         scanTask?.cancel()
         directoryScanTask?.cancel()
@@ -938,7 +943,9 @@ package final class AppModel {
 
     @discardableResult
     private func invalidateSourceProcessing() -> CancelledSourceProcessing {
+        pendingImportLabels.removeAll()
         let cancelled = CancelledSourceProcessing(
+            reviewTask: review.close(),
             sceneTask: cancelSceneGrouping(),
             scanTask: scanTask,
             directoryScanTask: directoryScanTask,
@@ -1459,6 +1466,7 @@ package final class AppModel {
             let store = try useCases.openCatalog.execute(libraryRoot: destinationURL)
             catalog = store
             targetCatalog = store
+            let approved = pendingImportLabels[destinationURL.standardizedFileURL] ?? [:]
             let groupsToImport = selectedGroups.filter { !$0.importableVariants.isEmpty }
             let sourceRoot = self.sourceURL
             let volumeUUID = self.sourceVolume?.volumeUUID
@@ -1497,7 +1505,8 @@ package final class AppModel {
                                     catalog: store,
                                     cancellation: cancellation,
                                     sourceRoot: sourceRoot,
-                                    volumeUUID: volumeUUID
+                                    volumeUUID: volumeUUID,
+                                    approvedLabelIDs: approved[group.id] ?? []
                                 )
                             }.value ?? ImportResult(groupID: group.id, message: "取り込みに失敗しました", copiedCount: 0, skippedCount: 0, failedCount: 1)
                         }
@@ -1511,6 +1520,9 @@ package final class AppModel {
                         guard self.currentScanToken == operationToken else {
                             taskGroup.cancelAll()
                             return
+                        }
+                        if result.failedCount == 0, result.labelError == nil {
+                            self.pendingImportLabels[destinationURL.standardizedFileURL]?[result.groupID] = nil
                         }
                         results.append(result)
                         completed += 1
@@ -1539,7 +1551,8 @@ package final class AppModel {
                                         catalog: store,
                                         cancellation: cancellation,
                                         sourceRoot: sourceRoot,
-                                        volumeUUID: volumeUUID
+                                        volumeUUID: volumeUUID,
+                                        approvedLabelIDs: approved[group.id] ?? []
                                     )
                                 }.value ?? ImportResult(groupID: group.id, message: "取り込みに失敗しました", copiedCount: 0, skippedCount: 0, failedCount: 1)
                             }
@@ -1558,7 +1571,7 @@ package final class AppModel {
                     self.progressText = "取り込みを中断しました（\(completed)/\(groupsToImport.count)組）"
                     return
                 }
-                let failedResults = results.filter { $0.failedCount > 0 }
+                let failedResults = results.filter { $0.failedCount > 0 || $0.labelError != nil }
                 let failures = failedResults.count
                 if !failedResults.isEmpty { self.errorMessage = failedResults.map(\.message).joined(separator: "\n") }
                 self.focusNextPendingImport()
@@ -2140,8 +2153,10 @@ package final class AppModel {
         let operationToken = currentScanToken
         isBusy = true
         progressText = "カードへのIOを停止しています…"
+        let reviewTask = review.close()
         let sceneTask = cancelSceneGrouping()
         Task { [weak self] in
+            await reviewTask?.value
             await sceneTask?.value
             // Detached reads must return so their file descriptors are
             // closed before Disk Arbitration is called.
