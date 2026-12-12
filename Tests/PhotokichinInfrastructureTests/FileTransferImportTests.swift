@@ -37,6 +37,38 @@ struct FileTransferImportTests {
         try requireNoPartialFiles(under: destination)
     }
 
+    @Test("An approved label waits for the whole pair and remains unique on retry")
+    func labelAfterCompleteImport() async throws {
+        let fixture = try makeFixture(prefix: "approved-label")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let group = try makeImportGroup(sourceRoot: fixture.source, basename: "IMG_01", jpegData: Data([1, 2]), rawData: Data([3, 4]), captureDate: .now)
+        let label = try fixture.catalog.createLabel(name: "人物", colorHex: "#aa0000")
+        let useCase = ImportPhotosUseCase(transfer: fixture.transfer)
+        func run() throws -> ImportResult {
+            try useCase.execute(group, to: fixture.library, template: "session", catalog: fixture.catalog, cancellation: nil,
+                                sourceRoot: fixture.source, volumeUUID: "test-volume", approvedLabelIDs: [label.id])
+        }
+        let folder = fixture.library.appending(path: "session")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let raw = folder.appending(path: "IMG_01.CR3")
+        try Data([9]).write(to: raw)
+        #expect(try run().failedCount == 1)
+        let photoID = try #require(fixture.catalog.photoID(for: folder.appending(path: "IMG_01.JPG")))
+        #expect(fixture.catalog.transferredLabels(for: photoID).isEmpty)
+        try FileManager.default.removeItem(at: raw)
+        let retry = try run()
+        #expect(retry.copiedCount == 1 && retry.skippedCount == 1 && retry.labelError == nil)
+        let again = try run()
+        #expect(again.skippedCount == 2 && again.labelError == nil)
+        #expect(fixture.catalog.transferredLabels(for: photoID).map(\.name) == ["人物"])
+        let browse = BrowsePhotosUseCase(scanner: InfrastructureTestSupport.scanner())
+        let seeds = try await browse.labeledPhotos(root: fixture.library, existing: nil, catalog: fixture.catalog, labelID: label.id)
+        #expect(seeds.map(\.basename) == ["IMG_01"])
+        try fixture.catalog.setLabel(label.id, on: [photoID], assigned: false)
+        let remaining = try await browse.labeledPhotos(root: fixture.library, existing: seeds, catalog: fixture.catalog, labelID: label.id)
+        #expect(remaining.isEmpty)
+    }
+
     @Test("New rendered and RAW pairs import through the generic transfer path")
     func newRenderedAndRawPairsImport() throws {
         let pairs: [(rendered: String, raw: String)] = [

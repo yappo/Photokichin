@@ -5,7 +5,7 @@ import Testing
 @testable import PhotokichinApplication
 @testable import PhotokichinPresentation
 
-private nonisolated final class LoadingGate<Value: Sendable>: @unchecked Sendable {
+nonisolated final class LoadingGate<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var started = false
     private var result: Result<Value, Never>?

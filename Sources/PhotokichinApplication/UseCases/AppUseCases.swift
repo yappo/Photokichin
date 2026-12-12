@@ -21,6 +21,17 @@ package struct BrowsePhotosUseCase: Sendable {
             progress: progress
         )
     }
+
+    @concurrent
+    package func labeledPhotos(root: URL, existing: [PhotoGroup]?, catalog: any CatalogRepository, labelID: String) async throws -> [PhotoGroup] {
+        let photos = try existing ?? execute(root: root, initialPresentationBatchSize: .max, initialPresentationGroupTarget: .max, progress: nil)
+        try Task.checkCancellation()
+        let snapshot = catalog.labelSnapshot(for: photos)
+        return photos.filter { photo in
+            guard let id = snapshot.photoIDByGroupID[photo.id] else { return false }
+            return snapshot.labelsByPhotoID[id]?.contains { $0.id == labelID } == true
+        }
+    }
 }
 
 package struct OpenCatalogUseCase: Sendable {
@@ -65,9 +76,10 @@ package struct ImportPhotosUseCase: Sendable {
         catalog: any CatalogRepository,
         cancellation: ImportCancellationToken?,
         sourceRoot: URL?,
-        volumeUUID: String?
+        volumeUUID: String?,
+        approvedLabelIDs: Set<String> = []
     ) throws -> ImportResult {
-        try transfer.importGroup(
+        let result = try transfer.importGroup(
             group,
             to: libraryRoot,
             template: template,
@@ -76,6 +88,25 @@ package struct ImportPhotosUseCase: Sendable {
             sourceRoot: sourceRoot,
             volumeUUID: volumeUUID
         )
+        guard !approvedLabelIDs.isEmpty, result.failedCount == 0 else { return result }
+        do {
+            try cancellation?.check()
+            var photoIDs: Set<String> = []
+            for variant in group.importableVariants {
+                let key = transfer.sourceKey(for: group, variant: variant, sourceRoot: sourceRoot, volumeUUID: volumeUUID)
+                guard let url = catalog.importedDestination(sourceKey: key, variant: variant, legacySourceKey: nil),
+                      let photoID = catalog.photoID(for: url) else { throw CocoaError(.fileReadUnknown) }
+                photoIDs.insert(photoID)
+            }
+            guard photoIDs.count == 1 else { throw CocoaError(.fileReadCorruptFile) }
+            for id in approvedLabelIDs { try catalog.setLabel(id, on: Array(photoIDs), assigned: true) }
+            return result
+        } catch {
+            let detail = "写真は保存されましたが、ラベルを付けられませんでした。" + error.localizedDescription
+            return ImportResult(groupID: result.groupID, message: result.message + " " + detail,
+                                copiedCount: result.copiedCount, skippedCount: result.skippedCount,
+                                failedCount: result.failedCount, labelError: detail)
+        }
     }
 
     package func installDownloadedFile(
@@ -186,6 +217,8 @@ package struct AppUseCases: Sendable {
     package let deletePhotos: DeletePhotosUseCase
     package let sharePhotos: SharePhotosUseCase
     package let mediaReader: any MediaReading
+    package let photoReviewer: any PhotoReviewing
+    package let sceneAnalyzer: any SceneAnalyzing
     package let ejectVolume: EjectVolumeUseCase
 
     package init(
@@ -196,6 +229,8 @@ package struct AppUseCases: Sendable {
         deletePhotos: DeletePhotosUseCase,
         sharePhotos: SharePhotosUseCase,
         mediaReader: any MediaReading,
+        photoReviewer: any PhotoReviewing,
+        sceneAnalyzer: any SceneAnalyzing,
         ejectVolume: EjectVolumeUseCase
     ) {
         self.browsePhotos = browsePhotos
@@ -205,6 +240,8 @@ package struct AppUseCases: Sendable {
         self.deletePhotos = deletePhotos
         self.sharePhotos = sharePhotos
         self.mediaReader = mediaReader
+        self.photoReviewer = photoReviewer
+        self.sceneAnalyzer = sceneAnalyzer
         self.ejectVolume = ejectVolume
     }
 }

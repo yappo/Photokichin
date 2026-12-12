@@ -163,6 +163,29 @@ private struct TestTransfer: FileTransferring {
 
 private final class TestAirDropSession: AirDropSessionHandling {}
 
+private struct TestReviewer: PhotoReviewing {
+    var gate: LoadingGate<Void>?
+    func focusSample(for photo: PhotoGroup, target: FocusTarget) async throws -> FocusSample? { nil }
+    func labelClusters(examples: [PhotoGroup], candidates: [PhotoGroup], progress: @Sendable (Int) async -> Void) async throws -> [LabelCluster] { [] }
+    func search(_ query: String, photos: [PhotoGroup], reference: PhotoGroup?, progress: @Sendable (Int, [PhotoSearchHit]) async -> Void) async throws -> String {
+        if let gate { await gate.run() }
+        await progress(photos.count, photos.map { PhotoSearchHit(photo: ReviewPhoto($0, preview: nil), evidence: query) })
+        return query
+    }
+}
+
+private struct TestSceneAnalyzer: SceneAnalyzing {
+    var gate: LoadingGate<Void>?
+    func analyze(_ photos: [PhotoGroup], progress: @Sendable (Int) async -> Void) async throws -> SceneAnalysis {
+        if let gate { await gate.run() }
+        var result = SceneAnalysis()
+        if let first = photos.first {
+            for photo in photos.prefix(3) { result.sceneByPhoto[photo.id] = first.id }
+        }
+        return result
+    }
+}
+
 private struct TestVolumeEjector: VolumeEjecting {
     func eject(volumeURL: URL) async throws {}
 }
@@ -174,7 +197,7 @@ private final class AppModelTestEnvironment {
     private let defaults: UserDefaults
     private let suiteName: String
 
-    init() {
+    init(sceneAnalyzer: TestSceneAnalyzer = TestSceneAnalyzer(), reviewer: TestReviewer = TestReviewer()) {
         suiteName = "PhotokichinTests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
@@ -188,6 +211,8 @@ private final class AppModelTestEnvironment {
             deletePhotos: DeletePhotosUseCase(transfer: transfer),
             sharePhotos: SharePhotosUseCase(transfer: transfer),
             mediaReader: TestMediaReader(),
+            photoReviewer: reviewer,
+            sceneAnalyzer: sceneAnalyzer,
             ejectVolume: EjectVolumeUseCase(ejector: TestVolumeEjector())
         )
         model = AppModel(
@@ -208,6 +233,114 @@ private final class AppModelTestEnvironment {
 @MainActor
 @Suite("AppModel workflows")
 struct AppModelWorkflowTests {
+    @Test("Scene disclosure, filters and the keyboard operate on the same shots")
+    func sceneSelection() async throws {
+        let env = AppModelTestEnvironment()
+        defer { env.cleanUp() }
+        let model = env.model
+        let root = try makeTemporaryDirectory(prefix: "scene-selection")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var photos = (0..<4).map { index in
+            makeWorkflowGroup(root: root, id: String(index), basename: String(index), imported: false, captureDate: .now)
+        }
+        let raw = root.appending(path: "1.CR3")
+        photos[1].rawURL = raw
+        try Data([1, 2, 3]).write(to: try #require(photos[1].renderedImageURL))
+        try Data([4, 5, 6]).write(to: raw)
+        model.sourceURL = root
+        model.replaceGroups(photos)
+        model.focus(photos[0])
+        model.toggleSceneGrouping()
+        await model.sceneAnalysisTask?.value
+        #expect(model.displayGroups.map(\.id) == ["0", "3"])
+        model.toggleScene("0", representative: photos[0])
+        model.focus(photos[1])
+        model.toggleFocusedSelection()
+        model.toggleScene("0", representative: photos[0])
+        #expect(model.selectedIDs == ["1"])
+        #expect(model.focusedIDs == ["0"])
+        model.operationFilter = .selected
+        #expect(model.displayGroups.map(\.id) == ["1"])
+        let destination = root.appending(path: "destination")
+        model.importSelected(to: destination, template: "{date}_{camera}")
+        await model.waitUntilIdle()
+        #expect(model.lastImportResults.map(\.groupID) == ["1"])
+        #expect(model.lastImportResults.first?.copiedCount == 2)
+        #expect(try Data(contentsOf: findFile(named: "1.CR3", under: destination)) == Data([4, 5, 6]))
+        model.toggleSceneGrouping()
+        #expect(model.displayGroups.map(\.id) == ["1"])
+        #expect(model.selectedIDs == ["1"])
+    }
+
+    @Test("Japanese search follows visible filters and can expand its scope to all frames")
+    func reviewSearchScope() async throws {
+        let env = AppModelTestEnvironment()
+        defer { env.cleanUp() }
+        let root = FileManager.default.temporaryDirectory
+        let photos = (0..<4).map { makeWorkflowGroup(root: root, id: String($0), basename: String($0), imported: false, captureDate: .now) }
+        let model = env.model
+        model.sourceURL = root
+        model.replaceGroups(photos)
+        model.sceneAnalysis = SceneAnalysis()
+        model.sceneAnalysis?.sceneByPhoto = ["0": "0", "1": "0", "2": "0"]
+        model.selectAll(in: Array(photos.dropFirst()))
+        model.operationFilter = .selected
+        model.review.query = "鳥"
+        model.runPhotoSearch()
+        await model.review.task?.value
+        #expect(Set(model.review.hits.map(\.id)) == ["1", "3"])
+        model.review.searchAll = true
+        model.runPhotoSearch()
+        await model.review.task?.value
+        #expect(Set(model.review.hits.map(\.id)) == ["1", "2", "3"])
+    }
+
+    @Test("Dismissing review drops late search results")
+    func cancelReview() async throws {
+        let gate = LoadingGate<Void>()
+        let env = AppModelTestEnvironment(reviewer: TestReviewer(gate: gate))
+        defer { env.cleanUp() }
+        let model = env.model
+        let root = FileManager.default.temporaryDirectory
+        model.sourceURL = root
+        model.replaceGroups([makeWorkflowGroup(root: root, id: "1", basename: "1", imported: false, captureDate: .now)])
+        model.review.tool = .search
+        model.review.query = "鳥"
+        model.runPhotoSearch()
+        await gate.waitUntilStarted()
+        let task = model.review.close()
+        gate.finish(())
+        await task?.value
+        #expect(model.review.hits.isEmpty && model.review.status.isEmpty)
+        #expect(!model.review.busy && model.review.tool == nil)
+    }
+
+    @Test("Source switch waits for a cancelled scene read and ignores its late result")
+    func cancelSceneScan() async throws {
+        let gate = LoadingGate<Void>()
+        let env = AppModelTestEnvironment(sceneAnalyzer: TestSceneAnalyzer(gate: gate))
+        defer { env.cleanUp() }
+        let root = try makeTemporaryDirectory(prefix: "scene-cancellation")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = env.model
+        model.sourceURL = root
+        model.replaceGroups(["A", "B"].map {
+            makeWorkflowGroup(root: root, id: $0, basename: $0, imported: false, captureDate: .now)
+        })
+        model.toggleSceneGrouping()
+        await gate.waitUntilStarted()
+        let next = root.appending(path: "another")
+        try createPhotos(in: next, prefix: "new", count: 2)
+        model.scan(url: next)
+        #expect(model.sceneProgress == nil)
+        #expect(model.sourceURL == root)
+        gate.finish(())
+        await model.waitUntilIdle()
+        #expect(model.sceneAnalysis == nil)
+        #expect(model.sourceURL?.standardizedFileURL == next.standardizedFileURL)
+        #expect(model.displayGroups.count == 2)
+    }
+
     @Test("Source switching publishes only the latest scan")
     func sourceSwitching() async throws {
         let root = try makeTemporaryDirectory(prefix: "Photokichin-appmodel-scan")
