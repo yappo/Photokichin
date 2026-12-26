@@ -165,9 +165,9 @@ extension LocalPhotoReviewer {
                     try Task.checkCancellation()
                     #if compiler(>=6.4)
                     if #available(macOS 27, *), conditions.modelAvailable, evidence == nil || conditions.inspectImage {
-                        if let match = await imageMatches(bytes, query: text) {
-                            if match { evidence = "Apple Intelligence · 画像の内容" }
-                        } else { incomplete += 1 }
+                        let match = await imageMatches(bytes, query: text)
+                        if match == nil { incomplete += 1 }
+                        evidence = Self.resolvedEvidence(evidence, imageMatch: match)
                     }
                     #endif
                 } else { incomplete += 1 }
@@ -182,6 +182,12 @@ extension LocalPhotoReviewer {
         }
         if incomplete > 0 { status += "。画像の確認ができなかった写真は\(incomplete)枚です" }
         return status
+    }
+
+    // An explicit rejection overrides a subject-only hit. Keep that hit if inference failed.
+    static func resolvedEvidence(_ candidate: String?, imageMatch: Bool?) -> String? {
+        guard let imageMatch else { return candidate }
+        return imageMatch ? "Apple Intelligence · 画像の内容" : nil
     }
 
     private func hit(_ photo: PhotoGroup, evidence: String) -> PhotoSearchHit {

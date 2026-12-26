@@ -62,6 +62,30 @@ struct PhotoReviewTests {
         #expect(try await reviewer.focusSample(for: shot(dir.appending(path: "missing.jpg")), target: target) == nil)
     }
 
+    @Test("Eye snapping picks either eye without treating the same face as two people")
+    func eyeSelection() {
+        let left = CGPoint(x: 0.45, y: 0.4)
+        let right = CGPoint(x: 0.48, y: 0.4)
+        let faces: [(left: CGPoint?, right: CGPoint?)] = [(left, right)]
+        #expect(LocalPhotoReviewer.selectEye(in: faces, near: nil) == left)
+        #expect(LocalPhotoReviewer.selectEye(in: faces, near: left) == left)
+        #expect(LocalPhotoReviewer.selectEye(in: faces, near: right) == right)
+        #expect(LocalPhotoReviewer.selectEye(in: [(nil, right)], near: nil) == right)
+        #expect(LocalPhotoReviewer.selectEye(in: faces, near: .zero) == nil)
+        let other = CGPoint(x: 0.54, y: 0.4)
+        let between = CGPoint(x: 0.51, y: 0.4)
+        #expect(LocalPhotoReviewer.selectEye(in: [(left, right), (other, nil)], near: between) == nil)
+    }
+
+    @Test("A rejected scene overrides a subject hit, while unavailable inference keeps it")
+    func imageSearchEvidence() {
+        let candidate = "被写体候補 · bird"
+        #expect(LocalPhotoReviewer.resolvedEvidence(candidate, imageMatch: false) == nil)
+        #expect(LocalPhotoReviewer.resolvedEvidence(candidate, imageMatch: nil) == candidate)
+        #expect(LocalPhotoReviewer.resolvedEvidence(nil, imageMatch: nil) == nil)
+        #expect(LocalPhotoReviewer.resolvedEvidence(nil, imageMatch: true) == "Apple Intelligence · 画像の内容")
+    }
+
     @Test("Candidates link back to the closest exemplar, including within a shared cluster")
     func labelClusters() async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

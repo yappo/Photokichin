@@ -74,15 +74,25 @@ struct LocalPhotoReviewer: PhotoReviewing {
         let request = VNDetectFaceLandmarksRequest()
         guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil else { return nil }
         let size = CGSize(width: image.width, height: image.height)
-        let eyes = (request.results ?? []).sorted { $0.boundingBox.width > $1.boundingBox.width }.compactMap { face -> CGPoint? in
-            guard let eye = face.landmarks?.leftEye ?? face.landmarks?.rightEye else { return nil }
-            let points = eye.pointsInImage(imageSize: size)
-            guard !points.isEmpty else { return nil }
+        func center(_ eye: VNFaceLandmarkRegion2D?) -> CGPoint? {
+            guard let points = eye?.pointsInImage(imageSize: size), !points.isEmpty else { return nil }
             return CGPoint(x: points.map(\.x).reduce(0, +) / CGFloat(points.count) / size.width,
                            y: 1 - points.map(\.y).reduce(0, +) / CGFloat(points.count) / size.height)
         }
-        guard let target else { return eyes.first }
-        let ranked = eyes.map { ($0, hypot($0.x - target.x, $0.y - target.y)) }.sorted { $0.1 < $1.1 }
+        let faces = (request.results ?? []).sorted { $0.boundingBox.width > $1.boundingBox.width }.map { face in
+            (left: center(face.landmarks?.leftEye), right: center(face.landmarks?.rightEye))
+        }
+        return Self.selectEye(in: faces, near: target)
+    }
+
+    static func selectEye(in faces: [(left: CGPoint?, right: CGPoint?)], near target: CGPoint?) -> CGPoint? {
+        guard let target else { return faces.lazy.compactMap { $0.left ?? $0.right }.first }
+        // Compare faces for ambiguity only after choosing the nearer eye of each face.
+        let ranked = faces.compactMap { face -> (CGPoint, CGFloat)? in
+            [face.left, face.right].compactMap { $0 }
+                .map { ($0, hypot($0.x - target.x, $0.y - target.y)) }
+                .min { $0.1 < $1.1 }
+        }.sorted { $0.1 < $1.1 }
         guard let nearest = ranked.first, nearest.1 < 0.18 else { return nil }
         if ranked.count > 1, ranked[1].1 - nearest.1 < 0.04 { return nil }
         return nearest.0
