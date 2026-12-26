@@ -610,11 +610,9 @@ package final class AppModel {
         }
         closeViewer()
         userMovedFocusForCurrentSource = false
-        focusedIDs.removeAll()
+        resetSourceSelection()
         focusBeforeFilter = nil
         lastFocusBeforeFilter = nil
-        selectedIDs.removeAll()
-        deleteCandidateIDs.removeAll()
         activeLabelIDs.removeAll()
         activeSavedLabelViewID = nil
         labels.removeAll()
@@ -809,11 +807,9 @@ package final class AppModel {
         closeViewer()
         thumbnailServices.camera.cancelAll()
         userMovedFocusForCurrentSource = false
-        focusedIDs.removeAll()
+        resetSourceSelection()
         focusBeforeFilter = nil
         lastFocusBeforeFilter = nil
-        selectedIDs.removeAll()
-        deleteCandidateIDs.removeAll()
         activeLabelIDs.removeAll()
         activeSavedLabelViewID = nil
         labels.removeAll()
@@ -941,9 +937,15 @@ package final class AppModel {
         rebuildGroupedPhotos()
     }
 
+    private func resetSourceSelection() {
+        focusedIDs.removeAll()
+        selectedIDs.removeAll()
+        deleteCandidateIDs.removeAll()
+        pendingImportLabels.removeAll()
+    }
+
     @discardableResult
     private func invalidateSourceProcessing() -> CancelledSourceProcessing {
-        pendingImportLabels.removeAll()
         let cancelled = CancelledSourceProcessing(
             reviewTask: review.close(),
             sceneTask: cancelSceneGrouping(),
@@ -993,9 +995,7 @@ package final class AppModel {
         groups.removeAll()
         groupedPhotos.removeAll()
         filteredGroupedPhotos.removeAll()
-        focusedIDs.removeAll()
-        selectedIDs.removeAll()
-        deleteCandidateIDs.removeAll()
+        resetSourceSelection()
         sourceURL = nil
         self.sourceVolume = nil
         isScanning = false
@@ -1019,9 +1019,7 @@ package final class AppModel {
         groups.removeAll()
         groupedPhotos.removeAll()
         filteredGroupedPhotos.removeAll()
-        focusedIDs.removeAll()
-        selectedIDs.removeAll()
-        deleteCandidateIDs.removeAll()
+        resetSourceSelection()
         sourceURL = nil
         sourceVolume = nil
         sourceCamera = nil
@@ -1961,6 +1959,10 @@ package final class AppModel {
             self.focusedIDs.subtract(result.completedGroupIDs)
             self.selectedIDs.subtract(result.completedGroupIDs)
             self.deleteCandidateIDs.subtract(result.completedGroupIDs)
+            self.pendingImportLabels = self.pendingImportLabels.compactMapValues { reservations in
+                let remaining = reservations.filter { !result.completedGroupIDs.contains($0.key) }
+                return remaining.isEmpty ? nil : remaining
+            }
             self.isBusy = false
             self.operationProgress = nil
             if result.failedFileCount == 0 {
@@ -2130,9 +2132,7 @@ package final class AppModel {
                     metadataCoordinator.resumeAfterQuiesce()
                     thumbnailServices.file.resumeAfterQuiesce()
                     self.groups.removeAll()
-                    self.selectedIDs.removeAll()
-                    self.focusedIDs.removeAll()
-                    self.deleteCandidateIDs.removeAll()
+                    self.resetSourceSelection()
                     self.sourceURL = nil
                     self.sourceCamera = nil
                     self.isBusy = false
@@ -2176,9 +2176,7 @@ package final class AppModel {
             do {
                 try await useCases.ejectVolume.execute(volumeURL: sourceURL)
                 self.groups = []
-                self.selectedIDs.removeAll()
-                self.focusedIDs.removeAll()
-                self.deleteCandidateIDs.removeAll()
+                self.resetSourceSelection()
                 self.sourceURL = nil
                 self.sourceVolume = nil
                 self.volumeMonitor.refresh()
@@ -2232,7 +2230,7 @@ package final class AppModel {
 
     func toggleFocusedDeleteCandidate() {
         guard canDeleteSourceFiles, !focusedIDs.isEmpty else { return }
-        toggleDeleteCandidate(for: focusedIDs)
+        toggleDeleteCandidate(for: focusedIDs.filter { navigationPositionByID[$0] != nil })
     }
 
     func selectAll() {

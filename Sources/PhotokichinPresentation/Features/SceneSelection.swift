@@ -53,9 +53,7 @@ extension AppModel {
                     var keepVisible = focusedIDs
                     if let firstVisiblePhotoID { keepVisible.insert(firstVisiblePhotoID) }
                     if let viewerGroupID { keepVisible.insert(viewerGroupID) }
-                    for id in keepVisible {
-                        if let sceneID = day.sceneByPhoto[id], sceneID != id { expandedScenes.insert(sceneID) }
-                    }
+                    revealScenes(containing: keepVisible, in: day)
                     sceneProgress = completed
                     if !day.sceneByPhoto.isEmpty { rebuildNavigation() }
                 }
@@ -71,6 +69,12 @@ extension AppModel {
 
     private func updateSceneProgress(_ count: Int, token: UUID) {
         if sceneAnalysisToken == token { sceneProgress = count }
+    }
+
+    func revealScenes(containing ids: Set<String>, in analysis: SceneAnalysis) {
+        for id in ids {
+            if let sceneID = analysis.sceneByPhoto[id], sceneID != id { expandedScenes.insert(sceneID) }
+        }
     }
 
     @discardableResult

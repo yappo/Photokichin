@@ -219,6 +219,9 @@ extension AppModel {
         if filtering, focusBeforeFilter == nil {
             focusBeforeFilter = focusedIDs
             lastFocusBeforeFilter = lastFocusedID
+        } else if !filtering, let focusBeforeFilter, let sceneAnalysis {
+            // Grouping may have hidden a previously focused shot while the filter was active.
+            revealScenes(containing: focusBeforeFilter, in: sceneAnalysis)
         }
 
         rebuildFilteredPhotos()
@@ -226,8 +229,7 @@ extension AppModel {
         if filtering {
             focusFirstVisiblePhoto()
         } else if let focusBeforeFilter {
-            let availableIDs = Set(groups.map(\.id))
-            let restoredIDs = focusBeforeFilter.intersection(availableIDs)
+            let restoredIDs = focusBeforeFilter.filter { navigationPositionByID[$0] != nil }
             focusedIDs = restoredIDs
             lastFocusedID = lastFocusBeforeFilter.flatMap { restoredIDs.contains($0) ? $0 : nil }
                 ?? restoredIDs.first

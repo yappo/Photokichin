@@ -272,6 +272,73 @@ struct AppModelWorkflowTests {
         #expect(model.selectedIDs == ["1"])
     }
 
+    @Test("Clearing a filter reveals the previously focused shot before Delete can target it")
+    func restoreFocusAfterGroupingWhileFiltered() async {
+        let env = AppModelTestEnvironment()
+        defer { env.cleanUp() }
+        let model = env.model
+        let root = FileManager.default.temporaryDirectory
+        let date = Date.now
+        let photos = ["A", "B", "C"].map {
+            makeWorkflowGroup(root: root, id: $0, basename: $0, imported: false, captureDate: date)
+        }
+        model.sourceURL = root
+        model.sourceVolume = MountedVolume(id: root.path, url: root, name: "card", isRemovable: true, isEjectable: true, volumeUUID: nil)
+        model.replaceGroups(photos)
+        model.selectAll(in: [photos[0]])
+        model.focus(photos[1])
+        model.operationFilter = .selected
+        model.toggleSceneGrouping()
+        await model.sceneAnalysisTask?.value
+        #expect(model.displayGroups.map(\.id) == ["A"])
+        model.operationFilter = .all
+        #expect(model.focusedIDs == ["B"])
+        #expect(model.navigationFocusedGroup?.id == "B")
+        #expect(model.displayGroups.map(\.id) == ["A", "B", "C"])
+        model.toggleFocusedDeleteCandidate()
+        #expect(model.deleteCandidateIDs == ["B"])
+
+        // Even a stale focus cannot mark hidden items after the scene is collapsed.
+        model.toggleScene("A", representative: photos[0])
+        model.setFocus(ids: ["C"])
+        model.toggleFocusedDeleteCandidate()
+        #expect(model.deleteCandidateIDs == ["B"])
+    }
+
+    @Test("Trashing another shot preserves pending labels until the source changes")
+    func pendingLabelsAfterTrash() async throws {
+        let env = AppModelTestEnvironment()
+        defer { env.cleanUp() }
+        let model = env.model
+        let root = try makeTemporaryDirectory(prefix: "pending-labels")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appending(path: "library").standardizedFileURL
+        let photos = ["A", "B"].map {
+            makeWorkflowGroup(root: root, id: $0, basename: $0, imported: false, captureDate: .now)
+        }
+        model.sourceURL = root
+        model.sourceVolume = MountedVolume(id: root.path, url: root, name: "card", isRemovable: true, isEjectable: true, volumeUUID: nil)
+        model.replaceGroups(photos)
+        model.libraryURL = destination
+        model.catalog = TestCatalogRepository(libraryRoot: destination)
+        model.review.labelID = "bird"
+        model.approveLabel(for: "A")
+        model.approveLabel(for: "B")
+        model.markDeleteCandidates(in: [photos[1]])
+        model.deleteCandidatesFromCard()
+        await yieldUntil { !model.isBusy }
+        #expect(!model.isBusy)
+        #expect(model.groups.map(\.id) == ["A"])
+        #expect(model.selectedIDs == ["A"])
+        #expect(model.pendingImportLabels[destination] == ["A": ["bird"]])
+
+        let next = root.appending(path: "next")
+        try createPhotos(in: next, prefix: "other", count: 1)
+        model.scan(url: next)
+        await model.waitUntilIdle()
+        #expect(model.pendingImportLabels.isEmpty)
+    }
+
     @Test("Japanese search follows visible filters and can expand its scope to all frames")
     func reviewSearchScope() async throws {
         let env = AppModelTestEnvironment()
